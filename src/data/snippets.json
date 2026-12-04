@@ -1194,6 +1194,16 @@
       "since": "4.53.0",
       "category": "chromium-pseudo",
       "args": []
+    },
+    "tmp-cover-ads": {
+      "since": "unknown",
+      "args": [
+        {
+          "name": "attributes",
+          "required": true,
+          "variadic": true
+        }
+      ]
     }
   },
   "deprecated": {
