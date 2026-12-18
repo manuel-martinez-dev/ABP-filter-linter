@@ -52,6 +52,6 @@
   },
   "dependencies": {
     "@eslint-community/regexpp": "4.12.2",
-    "css-what": "^6.1.0"
+    "css-what": "^8.1.0"
   }
 }
