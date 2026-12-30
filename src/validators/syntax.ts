@@ -1,6 +1,7 @@
 import type { LintResult } from '../types';
 import type { ParsedLine } from '../parser';
-import { findOptionsSeparator, isRegexFilter, hasMalformedWildcard } from './network';
+import { findOptionsSeparator, isRegexFilter, hasMalformedWildcard, normalizeNetworkBody } from './network';
+import { splitSnippetChain } from './snippets';
 
 export function detectSpacesInDomains(line: string): LintResult | null {
   // Cosmetic/snippet/extended/hiding-exception: check domain part before separator
@@ -19,21 +20,28 @@ export function detectSpacesInDomains(line: string): LintResult | null {
   }
 
   // Network rules: check $domain= option value
-  const dollarIdx = line.lastIndexOf('$');
-  if (dollarIdx !== -1) {
-    const optionsPart = line.slice(dollarIdx + 1).replace(/\s+$/, '');
-    const domainOptMatch = optionsPart.match(/(?:^|,)domain=([^,]*)/);
-    if (domainOptMatch && domainOptMatch.index !== undefined) {
-      const valueStart = dollarIdx + 1 + domainOptMatch.index + domainOptMatch[0].indexOf('=') + 1;
-      const spaceMatch = domainOptMatch[1].match(/\s+/);
+  const prefix = line.startsWith('@@') ? 2 : 0;
+  const body = line.slice(prefix).trimEnd();
+  const { text, rawIndex } = normalizeNetworkBody(body);
+  const dollarIdx = findOptionsSeparator(text);
+  if (dollarIdx === -1) return null;
+  let start = dollarIdx + 1;
+  for (const option of text.slice(start).split(',')) {
+    const end = start + option.length;
+    const eq = option.indexOf('=');
+    if (eq !== -1 && option.slice(0, eq).replace(/^~/, '').toLowerCase() === 'domain') {
+      const valueStart = rawIndex[start + eq] + 1;
+      const valueEnd = end < text.length ? rawIndex[end] : body.length;
+      const spaceMatch = body.slice(valueStart, valueEnd).match(/\s+/);
       if (!spaceMatch || spaceMatch.index === undefined) return null;
       return {
         message: 'Spaces are not allowed in domain list',
         severity: 'error',
-        startCol: valueStart + spaceMatch.index,
-        endCol: valueStart + spaceMatch.index + spaceMatch[0].length,
+        startCol: prefix + valueStart + spaceMatch.index,
+        endCol: prefix + valueStart + spaceMatch.index + spaceMatch[0].length,
       };
     }
+    start = end + 1;
   }
 
   return null;
@@ -141,7 +149,7 @@ export function detectTrailingWhitespace(line: string): LintResult | null {
 
 /** Key for duplicate detection; null for multi-snippet chains (deliberately skipped) */
 export function buildDuplicateKey(parsed: ParsedLine): string | null {
-  if (parsed.type === 'snippet' && parsed.body.includes(';')) return null;
+  if (parsed.type === 'snippet' && splitSnippetChain(parsed.body).length > 1) return null;
   return parsed.separator && parsed.type !== 'exception'
     ? `${parsed.domains.map(d => d.toLowerCase()).sort().join(',')}${parsed.separator}${parsed.body}`
     : parsed.raw.trim();

@@ -1,14 +1,15 @@
 import { parse } from 'css-what';
 import type { LintResult } from '../types';
-import { findActionBlock, isRestrictedByDomain, validateActionCss } from './utils';
+import { isRestrictedByDomain } from './utils';
+import { checkActionBlock, normalizeContentBody } from './action-block';
 
-/** filter_elemhide_not_specific_enough: generic ##/#@# body must be ≥3 raw chars (core checks untrimmed length) */
+/** filter_elemhide_not_specific_enough: generic ##/#@# body must be ≥3 chars after ABP normalizes it */
 export function checkGenericBodyLength(
   domains: string[],
   body: string,
   bodyOffset: number
 ): LintResult | null {
-  if (isRestrictedByDomain(domains) || body.length >= 3) return null;
+  if (isRestrictedByDomain(domains) || normalizeContentBody(body).length >= 3) return null;
   return {
     message: 'Generic content filter body must be at least 3 characters — add a domain or a longer selector',
     severity: 'error',
@@ -46,20 +47,9 @@ export function validateCosmeticSelector(
     return results;
   }
 
-  const { selectorPart: stripped, actionContent, blockStart } = findActionBlock(selector);
-  if (blockStart !== -1 && actionContent !== null) {
-    if (!actionContent) {
-      results.push({
-        message: 'Empty cosmetic action block',
-        severity: 'warning',
-        startCol: bodyOffset + blockStart,
-        endCol: bodyOffset + selector.length,
-      });
-    } else {
-      results.push(...validateActionCss(actionContent, bodyOffset + blockStart, bodyOffset + selector.length));
-    }
-  }
-  if (!stripped) return results;
+  const { selector: stripped, results: actionResults } = checkActionBlock(selector, bodyOffset);
+  results.push(...actionResults);
+  if (!stripped.trim()) return results;
 
   try {
     parse(stripped);

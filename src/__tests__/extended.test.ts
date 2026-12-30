@@ -48,9 +48,20 @@ describe('validateExtendedSelector', () => {
     expect(await validateExtendedSelector('div:-abp-has(.ad) { top: 0; }', 0)).toHaveLength(0);
   });
 
-  it('warns on empty action block', async () => {
+  it('errors on empty action block', async () => {
     const results = await validateExtendedSelector('div:-abp-has(.ad) { }', 0);
-    expect(results.some(r => r.severity === 'warning' && r.message.includes('Empty'))).toBe(true);
+    expect(results.some(r => r.severity === 'error' && r.message.includes('the block is empty'))).toBe(true);
+  });
+
+  it('errors on a colour ABP does not allow', async () => {
+    const results = await validateExtendedSelector('div:-abp-has(.ad) { color: red; }', 0);
+    expect(results.some(r => r.severity === 'error' && r.message.includes('"color: red"'))).toBe(true);
+  });
+
+  it('errors when no space precedes the action block', async () => {
+    const results = await validateExtendedSelector('div:-abp-has(.ad){remove:true;}', 0);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toContain('needs a space before "{"');
   });
 
   it('still validates pseudo-class when valid action block present', async () => {
@@ -90,18 +101,19 @@ describe('validateExtendedSelector', () => {
     expect(await validateExtendedSelector('div:-abp-has([data-x="val{x}"])', 0)).toHaveLength(0);
   });
 
-  it('warns on missing colon in extended action block', async () => {
+  it('errors on missing colon in extended action block', async () => {
     const results = await validateExtendedSelector('div:-abp-has(.ad) { display none }', 0);
-    expect(results.some(r => r.severity === 'warning' && r.message.includes('missing colon'))).toBe(true);
+    expect(results.some(r => r.severity === 'error' && r.message.includes('"display none"'))).toBe(true);
   });
 
-  it('warns on empty value in extended action block', async () => {
+  it('errors on empty value in extended action block', async () => {
     const results = await validateExtendedSelector('div:-abp-has(.ad) { display: }', 0);
-    expect(results.some(r => r.severity === 'warning' && r.message.includes('empty value'))).toBe(true);
+    expect(results.some(r => r.severity === 'error' && r.message.includes('"display"'))).toBe(true);
   });
 
-  it('does not detect action block when quote swallows brace', async () => {
+  it('reads an action block after an unclosed quote, as ABP does', async () => {
     const results = await validateExtendedSelector("div:-abp-contains('text { remove: true }", 0);
-    expect(results.every(r => !r.message.includes('Empty'))).toBe(true);
+    expect(results.some(r => r.message.includes('action block'))).toBe(false);
+    expect(results.some(r => r.message.includes('unclosed ABP pseudo-class argument'))).toBe(true);
   });
 });

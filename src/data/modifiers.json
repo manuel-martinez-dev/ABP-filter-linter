@@ -1,7 +1,6 @@
 {
   "valid": [
     "addheader",
-    "collapse",
     "csp",
     "document",
     "domain",
@@ -28,9 +27,12 @@
     "websocket",
     "xmlhttprequest"
   ],
-  "deprecated": [
-    "collapse"
-  ],
+  "deprecated": [],
+  "aliases": {
+    "background": "image",
+    "xbl": "other",
+    "dtd": "other"
+  },
   "valueRequired": [
     "csp",
     "domain",
@@ -68,6 +70,9 @@
   "mv3Unsupported": [
     "header",
     "sitekey"
+  ],
+  "mv3NoRule": [
+    "webrtc"
   ],
   "forbiddenAddheaderNames": [
     "x-content-type-options",

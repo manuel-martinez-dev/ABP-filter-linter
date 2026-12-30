@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { validateNetworkRule, findOptionsSeparator, MISSING_REGEX_OPTION_SEPARATOR } from '../validators/network';
 import { parseLine } from '../parser';
+import { lintRawLine } from '../validators/lint-line';
 
 describe('doubled network separators', () => {
   it.each([
@@ -172,19 +173,109 @@ describe('validateNetworkRule', () => {
     expect(validateNetworkRule('||ads.example.com^$~third-party', false, 0)).toHaveLength(0);
   });
 
-  it('accepts $webrtc modifier', () => {
-    expect(validateNetworkRule('||ads.example.com^$webrtc', false, 0)).toHaveLength(0);
+  it.each([
+    ['||ads.example.com^$webrtc', false],
+    ['@@||ads.example.com^$webrtc', true],
+    ['||ads.example.com^$webrtc,~script', false],
+    ['||ads.example.com^$webrtc,script', false],
+    ['||ads.example.com^$~script,webrtc', false],
+    ['||ads.example.com^$~addheader,webrtc', false],
+    ['||ads.example.com^$webrtc,third-party,domain=example.com', false],
+  ])('says the webrtc option makes no MV3 rule in %s', (rule, isException) => {
+    const body = isException ? rule.slice(2) : rule;
+    const results = validateNetworkRule(body, isException, 0).filter(r => r.message.includes('webrtc'));
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('warning');
+    expect(results[0].message).toBe('"webrtc" makes no rule in Chrome (MV3)');
+    expect(body.slice(results[0].startCol, results[0].endCol)).toBe('webrtc');
+  });
+
+  it.each(['||ads.example.com^$webrtc,document', '||ads.example.com^$webrtc,script,sitekey=abc'])(
+    'never claims the rest of %s still applies', rule => {
+      const results = validateNetworkRule(rule, false, 0);
+      expect(results.some(r => /still applies|has no effect there/.test(r.message))).toBe(false);
+      expect(results.some(r => r.message === '"webrtc" makes no rule in Chrome (MV3)')).toBe(true);
+    });
+
+  it('does not warn on $~webrtc', () => {
+    expect(validateNetworkRule('||ads.example.com^$~webrtc', false, 0)).toHaveLength(0);
   });
 
   it('accepts $webbundle modifier', () => {
     expect(validateNetworkRule('||ads.example.com^$webbundle', false, 0)).toHaveLength(0);
   });
 
-  it('warns on deprecated $collapse modifier', () => {
-    const results = validateNetworkRule('||ads.example.com^$collapse', false, 0);
+  it.each([
+    ['||ads.example.com^$collapse', false],
+    ['||ads.example.com^$~collapse', false],
+    ['||ads.example.com^$collapse', true],
+  ])('errors on unknown option in %s (exception: %s)', (rule, isException) => {
+    const results = validateNetworkRule(rule, isException, 0);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toBe('Unknown modifier "collapse"');
+  });
+
+  it.each([['background', 'image'], ['xbl', 'other'], ['dtd', 'other'], ['BACKGROUND', 'image']])(
+    'warns on legacy alias $%s', (alias, canonical) => {
+      const results = validateNetworkRule(`||ads.example.com^$${alias}`, false, 0);
+      expect(results).toHaveLength(1);
+      expect(results[0].severity).toBe('warning');
+      expect(results[0].message).toBe(`"${alias.toLowerCase()}" is a legacy alias of "${canonical}" — use "${canonical}"`);
+    });
+
+  it.each([['~background', 'image'], ['~xbl', 'other'], ['~dtd', 'other']])(
+    'keeps the negation when $%s is replaced as suggested', (option, canonical) => {
+      const rule = `||ads.example.com^$${option}`;
+      const [result] = validateNetworkRule(rule, false, 0);
+      expect(rule.slice(result.startCol, result.endCol)).toBe(option.slice(1));
+      const replaced = rule.slice(0, result.startCol) + canonical + rule.slice(result.endCol);
+      expect(replaced).toBe(`||ads.example.com^$~${canonical}`);
+    });
+
+  it('treats an alias as its canonical type for duplicates', () => {
+    const results = validateNetworkRule('||ads.example.com^$image,background', false, 0);
+    expect(results.some(r => r.message === 'Duplicate modifier "image"')).toBe(true);
+  });
+
+  it('treats an alias as its canonical type for document incompatibility', () => {
+    const results = validateNetworkRule('||ads.example.com^$document,background', false, 0);
+    expect(results.some(r => r.message === '"document" cannot be combined with "image"')).toBe(true);
+  });
+
+  it.each(['document', 'elemhide', 'generichide', 'genericblock'])('says $%s has no effect on a blocking rule', option => {
+    const results = validateNetworkRule(`||ads.example.com^$${option}`, false, 0);
+    expect(results.some(r => r.severity === 'error'
+      && r.message === `"${option}" has no effect on a blocking rule — use it on an exception rule (@@)`)).toBe(true);
+  });
+
+  it.each(['||ads.example.com^$addheader=x-a:b,document', '||ads.example.com^$addheader=x-a:b,script,document'])(
+    'allows document with addheader: %s', rule => {
+      expect(validateNetworkRule(rule, false, 0)).toHaveLength(0);
+    });
+
+  it.each([
+    ["||ads.example.com^$csp=script-src:'none'", false, "script-src:'none'"],
+    ["||ads.example.com^$csp=script-src:'none'", true, "script-src:'none'"],
+    ["||ads.example.com^$csp=script-src 'none'; img-src:'self'", false, "img-src:'self'"],
+  ])('warns on CSP colon form in %s (exception: %s)', (rule, isException, token) => {
+    const results = validateNetworkRule(rule, isException, 0);
     expect(results).toHaveLength(1);
     expect(results[0].severity).toBe('warning');
-    expect(results[0].message).toContain('collapse');
+    expect(results[0].message).toBe(`CSP needs a space between directive and value ("script-src 'none'") — the browser ignores "${token}"`);
+  });
+
+  it.each([
+    "||ads.example.com^$csp=script-src 'none'",
+    "||ads.example.com^$csp=script-src 'self' https:",
+    "||ads.example.com^$csp=script-src-attr 'none'",
+  ])('accepts CSP space form %s', rule => {
+    expect(validateNetworkRule(rule, false, 0)).toHaveLength(0);
+  });
+
+  it('does not inspect the value of a negated csp, which ABP discards', () => {
+    const results = validateNetworkRule("||ads.example.com^$~csp=script-src:'none'", false, 0);
+    expect(results.some(r => r.message.startsWith('CSP needs a space'))).toBe(false);
   });
 
   it('errors on double pipe in domain= value', () => {
@@ -963,5 +1054,51 @@ describe('report-2026-08-25 §6 regression contract (verified NOT gaps, network 
 
   it('||UPPER.com^$script', () => {
     expect(validateNetworkRule('||UPPER.com^$script', false, 0)).toHaveLength(0);
+  });
+});
+
+describe('option boundary and whitespace (review round 2)', () => {
+  const run = (line: string) => lintRawLine(line, 0);
+  const span = (line: string, r: { startCol: number; endCol: number }) => line.slice(r.startCol, r.endCol);
+
+  it.each([
+    '||example.com^$addheader=x-cost:price$usd',
+    '||example.com^$csp=img-src https://host.test/$assets',
+    '/ads$/$image',
+  ])('keeps a "$" inside an option value: %s', line => {
+    expect(run(line)).toHaveLength(0);
+  });
+
+  it.each(['||example.com/x$file.js=y$script', '||example.com/a$b.c$image,third-party'])('takes the options "$" ABP takes in %s', line => {
+    expect(run(line)).toHaveLength(0);
+  });
+
+  it('keeps a "$" inside a header value', () => {
+    const results = run('||example.com^$header=x-cost=price$usd');
+    expect(results.map(r => r.message)).toEqual(['"header" has no effect in Chrome (MV3) — Firefox only']);
+  });
+
+  it('validates options after a space before a comma', () => {
+    const line = '||example.com^$collapse ,script';
+    const results = run(line);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toBe('Unknown modifier "collapse"');
+    expect(span(line, results[0])).toBe('collapse');
+  });
+
+  it('rejects a spaced addheader with a broken value', () => {
+    const results = run('||example.com^$addheader =broken,document');
+    expect(results.some(r => r.severity === 'error' && r.message.includes('"addheader" value must be'))).toBe(true);
+  });
+
+  it('keeps alias and duplicate warnings after a spaced comma', () => {
+    const line = '||example.com^$background ,image';
+    const results = run(line);
+    expect(results.map(r => r.message)).toEqual([
+      '"background" is a legacy alias of "image" — use "image"',
+      'Duplicate modifier "image"',
+    ]);
+    expect(span(line, results[0])).toBe('background');
+    expect(span(line, results[1])).toBe('image');
   });
 });

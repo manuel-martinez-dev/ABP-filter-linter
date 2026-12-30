@@ -80,21 +80,21 @@ describe('lintLine — snippet exception routing', () => {
 
 describe('lintLine — double-quoted arguments', () => {
   it('warns on a double-quoted argument', () => {
-    const results = warnings('example.com#@$#log "hi"').filter(r => r.message.includes('Double quotes'));
+    const results = warnings('example.com#$#log "hi"').filter(r => r.message.includes('Double quotes'));
     expect(results).toHaveLength(1);
-    expect(results[0]).toMatchObject({ startCol: 'example.com#@$#log '.length, endCol: 'example.com#@$#log "hi"'.length });
+    expect(results[0]).toMatchObject({ startCol: 'example.com#$#log '.length, endCol: 'example.com#$#log "hi"'.length });
   });
 
   it('warns on a double-quoted selector argument', () => {
-    expect(warnings('example.com#@$#hide-if-contains "Ad" div').filter(r => r.message.includes('Double quotes'))).toHaveLength(1);
+    expect(warnings('example.com#$#hide-if-contains "Ad" div').filter(r => r.message.includes('Double quotes'))).toHaveLength(1);
   });
 
   it('does not warn on quotes inside an attribute selector', () => {
-    expect(warnings('example.com#@$#hide-if-contains Ad div[class="foo"]').some(r => r.message.includes('Double quotes'))).toBe(false);
+    expect(warnings('example.com#$#hide-if-contains Ad div[class="foo"]').some(r => r.message.includes('Double quotes'))).toBe(false);
   });
 
   it('does not warn on explicitly escaped literal quotes', () => {
-    expect(warnings(String.raw`example.com#@$#log \"hi\"`).some(r => r.message.includes('Double quotes'))).toBe(false);
+    expect(warnings(String.raw`example.com#$#log \"hi\"`).some(r => r.message.includes('Double quotes'))).toBe(false);
   });
 
   it('warns on a double-quoted argument in a #$# filter', () => {
@@ -106,15 +106,15 @@ describe('lintLine — double-quoted arguments', () => {
   });
 
   it('does not warn on single-quoted arguments', () => {
-    expect(warnings("example.com#@$#log 'hi'").some(r => r.message.includes('Double quotes'))).toBe(false);
+    expect(warnings("example.com#$#log 'hi'").some(r => r.message.includes('Double quotes'))).toBe(false);
   });
 
   it('does not warn on a double quote inside single quotes', () => {
-    expect(warnings(`example.com#@$#log 'say "hi"'`).some(r => r.message.includes('Double quotes'))).toBe(false);
+    expect(warnings(`example.com#$#log 'say "hi"'`).some(r => r.message.includes('Double quotes'))).toBe(false);
   });
 
   it('does not warn on a double quote inside a regex', () => {
-    expect(warnings('example.com#@$#hide-if-contains /a"b/ div').some(r => r.message.includes('Double quotes'))).toBe(false);
+    expect(warnings('example.com#$#hide-if-contains /a"b/ div').some(r => r.message.includes('Double quotes'))).toBe(false);
   });
 
   const quoted = (line: string) => warnings(line).filter(r => r.message.includes('Double quotes'));
@@ -197,11 +197,11 @@ describe('lintLine — regex boundary regressions', () => {
   });
 
   it('does not warn about double quotes inside a regex that contains a slash', () => {
-    expect(lint('example.com#@$#hide-if-contains /a/b"c/ div').some(r => r.message.includes('Double quotes'))).toBe(false);
+    expect(lint('example.com#$#hide-if-contains /a/b"c/ div').some(r => r.message.includes('Double quotes'))).toBe(false);
   });
 
   it('still warns about a wrapped double-quoted argument next to a regex', () => {
-    expect(lint('example.com#@$#hide-if-contains /a/b/ "div"').filter(r => r.message.includes('Double quotes'))).toHaveLength(1);
+    expect(lint('example.com#$#hide-if-contains /a/b/ "div"').filter(r => r.message.includes('Double quotes'))).toHaveLength(1);
   });
 });
 

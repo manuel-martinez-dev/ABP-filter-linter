@@ -1,8 +1,11 @@
 import modifierData from '../data/modifiers.json';
 import type { LintResult } from '../types';
+import { stripNonSpaceWhitespace } from './utils';
 
-export const VALID_MODIFIERS = new Set(modifierData.valid);
-const DEPRECATED = new Set(modifierData.deprecated ?? []);
+const ALIASES = new Map(Object.entries(modifierData.aliases));
+export const VALID_MODIFIERS = new Set([...modifierData.valid, ...ALIASES.keys()]);
+const DEPRECATED = new Set<string>(modifierData.deprecated);
+const MV3_NO_RULE = new Set(modifierData.mv3NoRule);
 const VALUE_REQUIRED = new Set(modifierData.valueRequired);
 const VALUE_OPTIONAL_ON_EXCEPTION = new Set(modifierData.valueOptionalOnException);
 const EXCEPTION_ONLY = new Set(modifierData.exceptionOnly);
@@ -60,6 +63,14 @@ function validateAddheaderValue(value: string): string | null {
   return null;
 }
 
+function cspColonToken(value: string): string | null {
+  for (const directive of value.split(';')) {
+    const first = directive.trim().split(/\s+/)[0];
+    if (first.includes(':')) return first;
+  }
+  return null;
+}
+
 /** filter_url_not_specific_enough: generic pattern (no domain=/sitekey=) must be ≥4 chars
  *  (minus |/|| prefix) or contain "*" — ABP applies this to @@ exceptions and regex filters too */
 function checkPatternSpecificity(pattern: string, bodyOffset: number, results: LintResult[]): void {
@@ -98,11 +109,63 @@ export function isRegexFilter(body: string): boolean {
   return body.length > 1 && body.startsWith('/') && body.endsWith('/');
 }
 
-/** Last "$" counts as options separator only if the rest looks like an option list; -1 for regex filters and literal "$" */
+const ABP_FILTER_OPTIONS = /\$(~?[\w-]+(?:=[^,]*)?(?:,~?[\w-]+(?:=[^,]*)?)*)$/;
+
+/** ABP's options "$" if the strict shape matches, else the last loosely matching "$"; -1 for regex filters and literal "$" */
 export function findOptionsSeparator(body: string): number {
+  const strict = ABP_FILTER_OPTIONS.exec(body);
+  if (strict) return strict.index;
   if (isRegexFilter(body)) return -1;
   const match = OPTIONS_RE.exec(body);
   return match ? match[1].length : -1;
+}
+
+const SPACED_VALUE_OPTION = /^ *(c *s *p|h *e *a *d *e *r|a *d *d *h *e *a *d *e *r) *=/i;
+
+export function normalizeNetworkBody(body: string): { text: string; rawIndex: number[] } {
+  const { text: spaced, rawIndex } = stripNonSpaceWhitespace(body);
+  const keep = new Array<boolean>(spaced.length).fill(true);
+  const dropSpaces = (from: number, to: number) => {
+    for (let i = from; i < to; i++) if (spaced[i] === ' ') keep[i] = false;
+  };
+
+  const stripped = spaced.replace(/ +/g, '');
+  const options = spaced.includes(' ') && stripped.includes('$') && /\b(csp|header|addheader)=/i.test(stripped)
+    ? ABP_FILTER_OPTIONS.exec(stripped) : null;
+  if (!options) {
+    dropSpaces(0, spaced.length);
+  } else {
+    let dollar = -1;
+    for (let n = stripped.slice(0, options.index).split('$').length; n > 0; n--) dollar = spaced.indexOf('$', dollar + 1);
+    dropSpaces(0, dollar);
+    let start = dollar + 1;
+    for (const option of spaced.slice(dollar + 1).split(',')) {
+      const end = start + option.length;
+      const valueOption = SPACED_VALUE_OPTION.exec(option);
+      if (!valueOption) {
+        dropSpaces(start, end);
+      } else {
+        const valueStart = start + valueOption[0].length;
+        dropSpaces(start, valueStart);
+        const value = spaced.slice(valueStart, end);
+        const first = valueStart + (value.length - value.trimStart().length);
+        const last = valueStart + value.trimEnd().length;
+        dropSpaces(valueStart, first);
+        dropSpaces(last, end);
+        for (let i = first + 1; i < last; i++) if (spaced[i] === ' ' && spaced[i - 1] === ' ') keep[i] = false;
+      }
+      start = end + 1;
+    }
+  }
+
+  let text = '';
+  const kept: number[] = [];
+  for (let i = 0; i < spaced.length; i++) {
+    if (!keep[i]) continue;
+    text += spaced[i];
+    kept.push(rawIndex[i]);
+  }
+  return { text, rawIndex: kept };
 }
 
 /** mirrors core: last match-case/~match-case wins */
@@ -296,6 +359,7 @@ export function validateNetworkRule(
 
   const seenPolarities = new Map<string, Set<boolean>>();
   const mv3Warned = new Set<string>();
+  const hasAddheader = modifiers.some(m => /^addheader(=|$)/i.test(m.trim()));
 
   for (const mod of modifiers) {
     const trimmedMod = mod.trim();
@@ -304,7 +368,7 @@ export function validateNetworkRule(
     // split at first "=" only — values may contain "=" (e.g. header=X-Frame-Options=deny)
     const eqIdx = raw.indexOf('=');
     // ABP matches option names case-insensitively
-    const key = (eqIdx === -1 ? raw : raw.slice(0, eqIdx)).toLowerCase();
+    let key = (eqIdx === -1 ? raw : raw.slice(0, eqIdx)).toLowerCase();
     const value = eqIdx === -1 ? undefined : raw.slice(eqIdx + 1);
     const leading = mod.length - mod.trimStart().length;
     const modStart = bodyOffset + dollarIdx + 1 + modRunningOffset + leading;
@@ -323,6 +387,17 @@ export function validateNetworkRule(
         });
       }
       continue;
+    }
+
+    const canonical = ALIASES.get(key);
+    if (canonical) {
+      results.push({
+        message: `"${key}" is a legacy alias of "${canonical}" — use "${canonical}"`,
+        severity: 'warning',
+        startCol: modStart + (negated ? 1 : 0),
+        endCol: modStart + (negated ? 1 : 0) + key.length,
+      });
+      key = canonical;
     }
 
     if (DEPRECATED.has(key)) {
@@ -361,9 +436,9 @@ export function validateNetworkRule(
     }
 
     // exception-only modifiers on non-@@ rules
-    if (!negated && EXCEPTION_ONLY.has(key) && !isException) {
+    if (!negated && EXCEPTION_ONLY.has(key) && !isException && !(key === 'document' && hasAddheader)) {
       results.push({
-        message: `"${key}" is only valid on exception rules (@@)`,
+        message: `"${key}" has no effect on a blocking rule — use it on an exception rule (@@)`,
         severity: 'error',
         startCol: modStart,
         endCol: modEnd,
@@ -384,6 +459,16 @@ export function validateNetworkRule(
       mv3Warned.add(key);
       results.push({
         message: `"${key}" has no effect in Chrome (MV3) — Firefox only`,
+        severity: 'warning',
+        startCol: modStart,
+        endCol: modEnd,
+      });
+    }
+
+    if (MV3_NO_RULE.has(key) && !negated && !mv3Warned.has(key)) {
+      mv3Warned.add(key);
+      results.push({
+        message: `"${key}" makes no rule in Chrome (MV3)`,
         severity: 'warning',
         startCol: modStart,
         endCol: modEnd,
@@ -520,6 +605,16 @@ export function validateNetworkRule(
       }
     }
 
+    const cspToken = key === 'csp' && !negated && value ? cspColonToken(value) : null;
+    if (cspToken) {
+      results.push({
+        message: `CSP needs a space between directive and value ("script-src 'none'") — the browser ignores "${cspToken}"`,
+        severity: 'warning',
+        startCol: modStart,
+        endCol: modEnd,
+      });
+    }
+
     modifierNames.push(key);
     if (!negated) positiveModifierNames.add(key);
   }
@@ -569,8 +664,7 @@ export function validateNetworkRule(
   // Incompatibility checks
   for (const [mod, incompatibles] of Object.entries(INCOMPATIBLE)) {
     if (!positiveModifierNames.has(mod)) continue;
-    // document can be combined with any modifier on exception (@@) rules
-    if (isException && mod === 'document') continue;
+    if (mod === 'document' && (isException || hasAddheader)) continue;
     for (const inc of incompatibles) {
       if (positiveModifierNames.has(inc)) {
         results.push({

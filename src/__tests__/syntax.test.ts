@@ -445,3 +445,19 @@ describe('domain-list checks on snippet exceptions (#@$#)', () => {
     expect(validateContentDomainEntries('/foo bar#@$#baz/')).toEqual([]);
   });
 });
+
+describe('buildDuplicateKey with semicolons', () => {
+  it('keys a single command with a trailing semicolon', () => {
+    const key = buildDuplicateKey(parseLine('rollingstone.com#$#tmp-cover-ads;', 0));
+    expect(key).not.toBeNull();
+    expect(buildDuplicateKey(parseLine('rollingstone.com#$#tmp-cover-ads;', 1))).toBe(key);
+  });
+
+  it('keys a single command with a quoted semicolon', () => {
+    expect(buildDuplicateKey(parseLine("example.com#$#log 'a;b'", 0))).not.toBeNull();
+  });
+
+  it('still skips multi-command chains', () => {
+    expect(buildDuplicateKey(parseLine('example.com#$#log a; log b', 0))).toBeNull();
+  });
+});

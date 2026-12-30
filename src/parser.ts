@@ -82,8 +82,8 @@ export function parseLine(raw: string, lineIndex: number): ParsedLine {
 
 /** Returns true if the document looks like an ABP filter list */
 export function isAbpDocument(lines: string[]): boolean {
-  if (lines.some(l => l.startsWith('[Adblock'))) return true;
-  return lines.some(l =>
+  if (lines.some(l => l.trimStart().startsWith('[Adblock'))) return true;
+  return lines.map(l => l.trimStart()).some(l =>
     l.includes('#$#') ||
     l.includes('#@$#') ||
     l.includes('#?#') ||

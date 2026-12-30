@@ -143,3 +143,13 @@ describe('parseLine — ABP-faithful fallback for damaged content filters', () =
     expect(parseLine('  ||example.com^', 0).bodyOffset).toBe(2);
   });
 });
+
+describe('isAbpDocument with indentation', () => {
+  it.each([['  ||example.com^$collapse'], ['\t@@||example.com^'], ['  [Adblock Plus 2.0]']])('detects %j', line => {
+    expect(isAbpDocument([line])).toBe(true);
+  });
+
+  it('still ignores Markdown headings', () => {
+    expect(isAbpDocument(['  ## Heading'])).toBe(false);
+  });
+});

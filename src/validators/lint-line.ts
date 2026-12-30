@@ -1,11 +1,11 @@
 import { parseLine } from '../parser';
 import type { ParsedLine } from '../parser';
 import type { LintResult } from '../types';
-import { splitSnippetChain, validateSnippetCall, validateSnippetChain, validateSnippetBody, detectDuplicateCalls, detectUnquotedRegexBreaks, detectLostRegexEscapes, detectDoubleQuotedArgs, snippetChainRequiresDomain } from './snippets';
+import { danglingEscapeFinding, splitSnippetChain, validateSnippetCall, validateSnippetChain, validateSnippetBody, detectDuplicateCalls, detectUnquotedRegexBreaks, detectLostRegexEscapes, detectDoubleQuotedArgs, snippetChainRequiresDomain } from './snippets';
 import { detectDoubleComma, detectDomainListEdges, detectSpacesInDomains, detectTrailingWhitespace, validateContentDomainEntries } from './syntax';
 import { detectRepair, remapColumns, TYPE_NAMES, detectDamagedNetworkPattern, hasPatternShapeFinding, indentOf } from './damaged-content';
-import { isRestrictedByDomain, domainScope } from './utils';
-import { validateNetworkRule } from './network';
+import { isRestrictedByDomain, domainScope, mapToRaw, stripNonSpaceWhitespace } from './utils';
+import { normalizeNetworkBody, validateNetworkRule } from './network';
 import { checkEmptyBody, checkGenericBodyLength, validateCosmeticSelector } from './cosmetic';
 import { validateExtendedSelector } from './extended';
 
@@ -32,6 +32,23 @@ function exceptionScopeWarning(parsed: ParsedLine): LintResult | null {
   };
 }
 
+function strippedWhitespaceWarning(parsed: ParsedLine, text: string, reads: string): LintResult | null {
+  if (text.length === parsed.body.length) return null;
+  let first = -1;
+  let last = -1;
+  for (let i = 0; i < parsed.body.length; i++) {
+    if (!/[^\S ]/.test(parsed.body[i])) continue;
+    if (first === -1) first = i;
+    last = i;
+  }
+  return {
+    message: `ABP removes tabs and other non-space whitespace and reads the ${reads} as "${text}"`,
+    severity: 'warning',
+    startCol: parsed.bodyOffset + first,
+    endCol: parsed.bodyOffset + last + 1,
+  };
+}
+
 export function lintLine(parsed: ParsedLine): LintResult[] {
   const results: LintResult[] = [];
 
@@ -40,59 +57,77 @@ export function lintLine(parsed: ParsedLine): LintResult[] {
   }
 
   if (parsed.type === 'snippet') {
-    const calls = splitSnippetChain(parsed.body);
+    const { text, rawIndex } = stripNonSpaceWhitespace(parsed.body);
+    const calls = splitSnippetChain(text);
     if (!isRestrictedByDomain(parsed.domains) && snippetChainRequiresDomain(calls)) {
       results.push(domainRequiredError(parsed));
     }
-    results.push(...validateSnippetBody(parsed.body, parsed.bodyOffset));
-    results.push(...validateSnippetChain(calls, parsed.bodyOffset));
-    results.push(...detectDuplicateCalls(calls, parsed.bodyOffset));
-    results.push(...detectUnquotedRegexBreaks(parsed.body, calls, parsed.bodyOffset));
-    results.push(...detectLostRegexEscapes(parsed.body, calls, parsed.bodyOffset));
-    results.push(...detectDoubleQuotedArgs(parsed.body, calls, parsed.bodyOffset));
-    for (const call of calls) {
-      results.push(...validateSnippetCall(call, parsed.bodyOffset));
-    }
+    const found: LintResult[] = [
+      ...validateSnippetBody(text, 0),
+      ...validateSnippetChain(calls, 0),
+      ...detectDuplicateCalls(calls, 0),
+      ...detectUnquotedRegexBreaks(text, calls, 0),
+      ...detectLostRegexEscapes(text, calls, 0),
+      ...detectDoubleQuotedArgs(text, calls, 0),
+      ...calls.flatMap(call => validateSnippetCall(call, 0)),
+    ];
+    const dangling = danglingEscapeFinding(text, 0);
+    if (dangling) found.push(dangling);
+    results.push(...mapToRaw(found, rawIndex, parsed.bodyOffset, parsed.body.length));
+    const glued = strippedWhitespaceWarning(parsed, text, 'snippet');
+    if (glued) results.push(glued);
   }
 
   if (parsed.type === 'snippet-exception') {
-    const emptyBody = checkEmptyBody(parsed.body, parsed.separator, parsed.bodyOffset);
+    const { text, rawIndex } = stripNonSpaceWhitespace(parsed.body);
+    const emptyBody = checkEmptyBody(text, parsed.separator, 0);
+    const found: LintResult[] = [];
     if (emptyBody) {
-      results.push(emptyBody);
+      found.push(emptyBody);
     } else {
-      const calls = splitSnippetChain(parsed.body);
-      results.push(...validateSnippetBody(parsed.body, parsed.bodyOffset));
-      results.push(...detectDuplicateCalls(calls, parsed.bodyOffset));
-      results.push(...detectUnquotedRegexBreaks(parsed.body, calls, parsed.bodyOffset));
-      results.push(...detectLostRegexEscapes(parsed.body, calls, parsed.bodyOffset));
-      results.push(...detectDoubleQuotedArgs(parsed.body, calls, parsed.bodyOffset));
+      const calls = splitSnippetChain(text);
+      found.push(...validateSnippetBody(text, 0), ...detectDuplicateCalls(calls, 0), ...calls.flatMap(call => validateSnippetCall(call, 0, true)));
+      const dangling = danglingEscapeFinding(text, 0);
+      if (dangling) found.push(dangling);
       const scopeWarning = exceptionScopeWarning(parsed);
       if (scopeWarning) results.push(scopeWarning);
-      for (const call of calls) {
-        results.push(...validateSnippetCall(call, parsed.bodyOffset));
-      }
     }
+    results.push(...mapToRaw(found, rawIndex, parsed.bodyOffset, parsed.body.length));
+    const glued = strippedWhitespaceWarning(parsed, text, 'snippet');
+    if (glued) results.push(glued);
   }
 
   if (parsed.type === 'network' || parsed.type === 'exception') {
-    results.push(...validateNetworkRule(parsed.body, parsed.type === 'exception', parsed.bodyOffset));
+    const { text, rawIndex } = normalizeNetworkBody(parsed.body);
+    const found = validateNetworkRule(text, parsed.type === 'exception', 0);
+    results.push(...mapToRaw(found, rawIndex, parsed.bodyOffset, parsed.body.length));
   }
 
   if (parsed.type === 'cosmetic' || parsed.type === 'hiding-exception') {
-    const emptyBody = checkEmptyBody(parsed.body, parsed.separator, parsed.bodyOffset);
+    const { text, rawIndex } = stripNonSpaceWhitespace(parsed.body);
+    const found: LintResult[] = [];
+    const emptyBody = checkEmptyBody(text, parsed.separator, 0);
     if (emptyBody) {
-      results.push(emptyBody);
+      found.push(emptyBody);
     } else {
-      const tooGeneric = checkGenericBodyLength(parsed.domains, parsed.body, parsed.bodyOffset);
-      if (tooGeneric) results.push(tooGeneric);
+      const tooGeneric = checkGenericBodyLength(parsed.domains, text, 0);
+      if (tooGeneric) found.push(tooGeneric);
     }
-    results.push(...validateCosmeticSelector(parsed.body, parsed.bodyOffset));
+    found.push(...validateCosmeticSelector(text, 0));
+    results.push(...mapToRaw(found, rawIndex, parsed.bodyOffset, parsed.body.length));
+    const glued = strippedWhitespaceWarning(parsed, text, 'selector');
+    if (glued) results.push(glued);
   }
 
   if (parsed.type === 'extended') {
-    const emptyBody = checkEmptyBody(parsed.body, parsed.separator, parsed.bodyOffset);
-    if (emptyBody) results.push(emptyBody);
-    results.push(...validateExtendedSelector(parsed.body, parsed.bodyOffset));
+    const { text, rawIndex } = stripNonSpaceWhitespace(parsed.body);
+    const found: LintResult[] = [];
+    const emptyBody = checkEmptyBody(text, parsed.separator, 0);
+    if (emptyBody) found.push(emptyBody);
+    found.push(...validateExtendedSelector(text, 0));
+    results.push(...mapToRaw(found, rawIndex, parsed.bodyOffset, parsed.body.length));
+    const glued = strippedWhitespaceWarning(parsed, text, 'selector');
+    if (glued) results.push(glued);
   }
 
   return results;

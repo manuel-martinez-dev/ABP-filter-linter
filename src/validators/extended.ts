@@ -1,6 +1,7 @@
 import { parse } from 'css-what';
 import type { LintResult } from '../types';
-import { findActionBlock, validateActionCss } from './utils';
+import { checkActionBlock } from './action-block';
+import { maskQuoted, quotedEnd } from './utils';
 
 const VALID_ABP_PSEUDOS = new Set([
   ':-abp-has',
@@ -15,6 +16,12 @@ function stripAbpPseudos(selector: string): string | null {
   let result = '';
   let i = 0;
   while (i < selector.length) {
+    if (selector[i] === '"' || selector[i] === "'") {
+      const end = quotedEnd(selector, i);
+      result += selector.slice(i, end);
+      i = end;
+      continue;
+    }
     abpRe.lastIndex = i;
     const abpMatch = abpRe.exec(selector);
     if (abpMatch) {
@@ -53,7 +60,8 @@ function validateAbpHasInners(
   const re = /:-abp-has\(/g;
   let match: RegExpExecArray | null;
 
-  while ((match = re.exec(selector)) !== null) {
+  const unquoted = maskQuoted(selector);
+  while ((match = re.exec(unquoted)) !== null) {
     const argStart = match.index + match[0].length;
     let depth = 1;
     let inQuote = false;
@@ -117,26 +125,16 @@ export function validateExtendedSelector(
     return results;
   }
 
-  const { selectorPart: stripped, actionContent, blockStart } = findActionBlock(selector);
-  if (blockStart !== -1 && actionContent !== null) {
-    if (!actionContent) {
-      results.push({
-        message: 'Empty cosmetic action block',
-        severity: 'warning',
-        startCol: bodyOffset + blockStart,
-        endCol: bodyOffset + selector.length,
-      });
-    } else {
-      results.push(...validateActionCss(actionContent, bodyOffset + blockStart, bodyOffset + selector.length));
-    }
-  }
+  const { selector: stripped, results: actionResults } = checkActionBlock(selector, bodyOffset);
+  results.push(...actionResults);
 
   const selectorForPseudo = stripped || selector;
 
   const pseudoRegex = /:[-\w]+\(/g;
   let match: RegExpExecArray | null;
 
-  while ((match = pseudoRegex.exec(selectorForPseudo)) !== null) {
+  const unquoted = maskQuoted(selectorForPseudo);
+  while ((match = pseudoRegex.exec(unquoted)) !== null) {
     const token = match[0].slice(0, -1);
     if (token.startsWith(':-abp-') && !VALID_ABP_PSEUDOS.has(token)) {
       const start = bodyOffset + match.index;

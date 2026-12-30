@@ -1,6 +1,9 @@
 import { RegExpParser, visitRegExpAST } from '@eslint-community/regexpp';
+import { isTraversal, parse as parseCss } from 'css-what';
+import type { Selector } from 'css-what';
 import snippetData from '../data/snippets.json';
 import type { LintResult } from '../types';
+import { maskQuoted, stripCssComments } from './utils';
 
 interface ArgSchema {
   name: string;
@@ -8,11 +11,16 @@ interface ArgSchema {
   variadic?: boolean;
   max?: number;
   enum?: string[];
-  allowsNumericLiteral?: boolean;
+  enumCaseInsensitive?: boolean;
+  keywords?: string[];
+  pairs?: boolean;
   numeric?: boolean;
   pattern?: string;
-  regex?: boolean | 'comma-separated' | 'space-separated' | 'unflagged';
+  regex?: boolean | 'comma-separated' | 'space-separated' | 'unflagged' | 'needle-tokens';
   regexPrefix?: string;
+  warnUnless?: string[];
+  selector?: boolean | 'search';
+  nonEmpty?: boolean;
   when?: { arg: number; equals: string; required?: boolean };
 }
 
@@ -24,11 +32,11 @@ interface SnippetSchema {
   race?: boolean;
 }
 
-const SNIPPETS = snippetData.snippets as Record<string, SnippetSchema>;
-const DEPRECATED = snippetData.deprecated as Record<string, string>;
+const SNIPPETS = new Map(Object.entries(snippetData.snippets as Record<string, SnippetSchema>));
+const DEPRECATED = new Map(Object.entries(snippetData.deprecated as Record<string, string>));
 
 /** Hyphenated names only — short ones (log, race, …) collide with legit text args */
-const NESTABLE_NAMES = [...Object.keys(SNIPPETS), ...Object.keys(DEPRECATED)].filter(n => n.includes('-'));
+const NESTABLE_NAMES = [...SNIPPETS.keys(), ...DEPRECATED.keys()].filter(n => n.includes('-'));
 
 /** Snippet name at the start of an arg value = likely a call pasted inside quotes */
 function findNestedSnippetName(argVal: string): string | null {
@@ -75,7 +83,7 @@ function levenshtein(a: string, b: string): number {
   return dp[m][n];
 }
 
-export const SNIPPET_NAMES: readonly string[] = Object.keys(SNIPPETS);
+export const SNIPPET_NAMES: readonly string[] = [...SNIPPETS.keys()];
 export const SNIPPET_NAME_SET: ReadonlySet<string> = new Set(SNIPPET_NAMES);
 
 function findClosest(name: string): string | null {
@@ -94,71 +102,47 @@ export function closestSnippet(name: string): { name: string; distance: number }
 
 interface ParsedArgDetail {
   value: string;
-  start: number;   // position of first value content char in argBody (after opening quote)
-  end: number;     // position after last value content char in argBody (before closing quote)
-  rawEnd: number;  // position after last raw source char including closing quote
+  rawStart: number;
+  start: number;
+  end: number;
+  rawEnd: number;
+}
+
+const FULLY_QUOTED = /^'(?:[^'\\]|\\[\s\S])*'$/;
+
+function closingRegexSlash(body: string, open: number): number {
+  for (let j = open + 1; j < body.length; j++) {
+    if (body[j] === '\\') { j++; continue; }
+    if (body[j] === "'") return -1;
+    if (body[j] === '/') return j;
+  }
+  return -1;
 }
 
 function parseSnippetArgsDetailed(body: string): ParsedArgDetail[] {
   const result: ParsedArgDetail[] = [];
-  let value = '';
-  let inQuote = false;
-  let inRegex = false;
-  let contentStart = -1;
   let i = 0;
-
-  const flush = (contentEnd: number, rawEnd: number) => {
-    result.push({ value, start: contentStart, end: contentEnd, rawEnd });
-    value = '';
-    contentStart = -1;
-  };
-
   while (i < body.length) {
-    const ch = body[i];
-
-    if (inRegex) {
-      if (ch === '\\' && i + 1 < body.length) { value += ch + body[i + 1]; i += 2; continue; }
-      if (ch === '/') {
-        inRegex = false; value += ch; i++;
-        if (i >= body.length || body[i] === ' ') flush(i, i);
-        continue;
-      }
-      value += ch; i++;
-      continue;
+    if (body[i] === ' ' || body[i] === '\t') { i++; continue; }
+    const rawStart = i;
+    let value = '';
+    const close = body[i] === '/' ? closingRegexSlash(body, i) : -1;
+    if (close !== -1) {
+      value += body.slice(i, close + 1);
+      i = close + 1;
     }
-
-    if (ch === '\\' && i + 1 < body.length) {
-      if (contentStart === -1) contentStart = i;
-      value += body[i + 1]; i += 2;
-      continue;
-    }
-
-    if (ch === "'" && !inQuote) {
-      contentStart = i + 1; inQuote = true; i++;
-      continue;
-    }
-
-    if (ch === "'" && inQuote) {
-      inQuote = false; flush(i, i + 1); i++;
-      continue;
-    }
-
-    if ((ch === ' ' || ch === '\t') && !inQuote) {
-      if (value.length > 0 && contentStart !== -1) flush(i, i);
+    let inQuote = false;
+    while (i < body.length) {
+      const ch = body[i];
+      if (ch === '\\' && i + 1 < body.length) { value += body[i + 1]; i += 2; continue; }
+      if (ch === "'") { inQuote = !inQuote; i++; continue; }
+      if (!inQuote && (ch === ' ' || ch === '\t')) break;
+      value += ch;
       i++;
-      continue;
     }
-
-    if (ch === '/' && !inQuote && value.length === 0 && contentStart === -1) {
-      contentStart = i; inRegex = true; value += ch; i++;
-      continue;
-    }
-
-    if (contentStart === -1) contentStart = i;
-    value += ch; i++;
+    const quoted = FULLY_QUOTED.test(body.slice(rawStart, i));
+    result.push({ value, rawStart, start: quoted ? rawStart + 1 : rawStart, end: quoted ? i - 1 : i, rawEnd: i });
   }
-
-  if (value.length > 0 && contentStart !== -1) flush(body.length, body.length);
   return result;
 }
 
@@ -170,17 +154,17 @@ export interface SnippetCall {
   argOffsets?: Array<{ start: number; end: number }>;
   /** char offset of the snippet name within the body */
   nameOffset: number;
+  nameLength?: number;
   ambiguous?: boolean;
 }
 
-function unquotedRegexBreak(raw: string): ';' | ' ' | null {
-  let bare: ';' | ' ' | null = null;
-  for (let i = 0; i < raw.length; i++) {
+function unquotedRegexBreak(raw: string): boolean {
+  const close = closingRegexSlash(raw, 0);
+  for (let i = 1; i < close; i++) {
     if (raw[i] === '\\') { i++; continue; }
-    if (raw[i] === ';') return ';';
-    if (raw[i] === ' ' || raw[i] === '\t') bare = ' ';
+    if (raw[i] === ' ' || raw[i] === '\t') return true;
   }
-  return bare;
+  return false;
 }
 
 const isBoundary = (ch: string | undefined) =>
@@ -190,36 +174,59 @@ interface BodyScanHandlers {
   escape?: (i: number) => void;
   quoteOpen?: (i: number) => void;
   quoteClose?: (i: number) => void;
-  regexChar?: (i: number) => void;
   separator?: (i: number) => void;
   char?: (i: number) => void;
 }
 
-/** Shared escape/quote/regex walker; parseSnippetArgsDetailed stays separate (value-position regex entry, merges adjacent runs) */
+/** Shared escape/quote walker; parseSnippetArgsDetailed stays separate (value-position regex entry, merges adjacent runs) */
 function scanBody(body: string, on: BodyScanHandlers): { inQuote: boolean; quoteStart: number } {
   let inQuote = false;
-  let inRegex = false;
   let quoteStart = -1;
 
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
     if (ch === '\\' && i + 1 < body.length) { on.escape?.(i); i++; continue; }
-    if (inRegex) {
-      if (ch === '/') inRegex = false;
-      on.regexChar?.(i);
-      continue;
-    }
     if (ch === "'") {
       if (!inQuote) { inQuote = true; quoteStart = i; on.quoteOpen?.(i); }
       else { inQuote = false; quoteStart = -1; on.quoteClose?.(i); }
       continue;
     }
     if (ch === ';' && !inQuote) { on.separator?.(i); continue; }
-    if (ch === '/' && !inQuote && isBoundary(body[i - 1])) { inRegex = true; on.regexChar?.(i); continue; }
     on.char?.(i);
   }
 
   return { inQuote, quoteStart };
+}
+
+export function endsWithDanglingEscape(body: string): boolean {
+  const text = body.trimEnd();
+  let slashes = 0;
+  for (let k = text.length - 1; k >= 0 && text[k] === '\\'; k--) slashes++;
+  return slashes % 2 === 1;
+}
+
+export function danglingEscapeFinding(body: string, bodyOffset: number): LintResult | null {
+  if (!endsWithDanglingEscape(body)) return null;
+  let lastSeparator = -1;
+  scanBody(body, { separator: i => { lastSeparator = i; } });
+  const tail = body.slice(lastSeparator + 1);
+  return {
+    message: 'The filter ends with a backslash, which escapes the end of the filter — ABP drops this command',
+    severity: 'error',
+    startCol: bodyOffset + lastSeparator + 1 + (tail.length - tail.trimStart().length),
+    endCol: bodyOffset + body.trimEnd().length,
+  };
+}
+
+function trimCommand(part: string): string {
+  let end = part.length;
+  while (end > 0 && /\s/.test(part[end - 1])) {
+    let slashes = 0;
+    for (let k = end - 2; k >= 0 && part[k] === '\\'; k--) slashes++;
+    if (slashes % 2 === 1) break;
+    end--;
+  }
+  return part.slice(0, end).trimStart();
 }
 
 /** Split a snippet filter body (after #$#) by `;` respecting single-quoted strings */
@@ -230,33 +237,33 @@ export function splitSnippetChain(body: string): SnippetCall[] {
     escape: i => { current += body[i] + body[i + 1]; },
     quoteOpen: i => { current += body[i]; },
     quoteClose: i => { current += body[i]; },
-    regexChar: i => { current += body[i]; },
     separator: () => { parts.push(current); current = ''; },
     char: i => { current += body[i]; },
   });
   if (current.length > 0) parts.push(current);
+  if (endsWithDanglingEscape(body)) parts.pop();
 
   const calls: SnippetCall[] = [];
   let offset = 0;
 
   for (const part of parts) {
-    const trimmed = part.trim();
+    const trimmed = trimCommand(part);
     if (trimmed.length === 0) { offset += part.length + 1; continue; }
 
-    const spaceIdx = trimmed.search(/[ \t]/);
-    const name = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
-    const argBody = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1);
-
-    const nameOffset = body.indexOf(trimmed, offset);
-    const detailed = argBody ? parseSnippetArgsDetailed(argBody) : [];
-    const args = detailed.map(a => a.value);
-    const argBodyBase = nameOffset + name.length + 1;
-    const argOffsets = detailed.map(a => ({ start: argBodyBase + a.start, end: argBodyBase + a.end }));
-
-    const runtimeArgs = detailed.map(a => decodeSnippetArgument(argBody.slice(a.start, a.end)));
-    const ambiguous = detailed.some(a =>
-      argBody[a.start] === '/' && argBody[a.start - 1] !== "'" && unquotedRegexBreak(argBody.slice(a.start, a.end)) !== null);
-    calls.push({ name, args, runtimeArgs, argOffsets, nameOffset, ambiguous });
+    const base = body.indexOf(trimmed, offset);
+    const [nameToken, ...argTokens] = parseSnippetArgsDetailed(trimmed);
+    const name = decodeSnippetArgument(trimmed.slice(nameToken.start, nameToken.end)) ?? nameToken.value;
+    const ambiguous = argTokens.some(a =>
+      trimmed[a.start] === '/' && trimmed[a.start - 1] !== "'" && unquotedRegexBreak(trimmed.slice(a.start, a.end)));
+    calls.push({
+      name,
+      nameLength: nameToken.rawEnd - nameToken.rawStart,
+      args: argTokens.map(a => a.value),
+      runtimeArgs: argTokens.map(a => decodeSnippetArgument(trimmed.slice(a.start, a.end))),
+      argOffsets: argTokens.map(a => ({ start: base + a.start, end: base + a.end })),
+      nameOffset: base + nameToken.rawStart,
+      ambiguous,
+    });
     offset += part.length + 1;
   }
 
@@ -268,6 +275,7 @@ function decodeSnippetArgument(raw: string, offsets?: Array<{ start: number; end
   for (let i = 0; i < raw.length;) {
     const start = i;
     let character = raw[i++];
+    if (character === "'") continue;
     if (character === '\\') {
       if (i === raw.length) return null;
       character = raw[i++];
@@ -301,25 +309,108 @@ function regexParts(pattern: string): { source: string; flags: string } | null {
   return end > 0 ? { source: pattern.slice(1, end), flags: pattern.slice(end + 1) } : null;
 }
 
+interface NeedleToken {
+  token: string;
+  pattern: string;
+  url: boolean;
+  rawStart: number;
+  start: number;
+}
+
+function needleTokens(value: string): NeedleToken[] {
+  return [...value.matchAll(/\S+/g)].map(match => {
+    const url = match[0].startsWith('url:');
+    const rawStart = match.index ?? 0;
+    return { token: match[0], pattern: url ? match[0].slice(4) : match[0], url, rawStart, start: rawStart + (url ? 4 : 0) };
+  });
+}
+
 function regexPatterns(value: string, arg: ArgSchema): string[] {
   if (arg.regexPrefix && value.startsWith(arg.regexPrefix)) value = value.slice(arg.regexPrefix.length);
   const mode = arg.regex;
   return mode === 'comma-separated' ? value.split(',').map(s => s.trim())
-    : mode === 'space-separated' ? value.split(/ +/) : [value];
+    : mode === 'space-separated' ? value.split(/ +/)
+    : mode === 'needle-tokens' ? needleTokens(value).map(t => t.pattern) : [value];
+}
+
+function isMalformedPattern(pattern: string, arg: ArgSchema): boolean {
+  if (arg.regex === 'unflagged' && !pattern.endsWith('/')) return false;
+  const parts = regexParts(pattern);
+  if (!parts) return false;
+  try {
+    new RegExp(parts.source, parts.flags);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function hasMalformedRegex(value: string, arg: ArgSchema): boolean {
-  return regexPatterns(value, arg).some(pattern => {
-    if (arg.regex === 'unflagged' && !pattern.endsWith('/')) return false;
-    const parts = regexParts(pattern);
-    if (!parts) return false;
+  return regexPatterns(value, arg).some(pattern => isMalformedPattern(pattern, arg));
+}
+
+function cutNeedleRegex(tokens: NeedleToken[], value: string): string | null {
+  let close = -1;
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const first = tokens[i].pattern;
+    if (!first.startsWith('/') || first.indexOf('/', 1) !== -1) continue;
+    if (close <= i) {
+      close = i + 1;
+      while (close < tokens.length && !tokens[close].url && !/\/[dgimsuyv]*$/.test(tokens[close].token)) close++;
+    }
+    if (close === tokens.length || tokens[close].url) continue;
+    const parts = regexParts([first, ...tokens.slice(i + 1, close + 1).map(t => t.token)].join(' '));
+    if (!parts) continue;
     try {
       new RegExp(parts.source, parts.flags);
-      return false;
+      return value.slice(tokens[i].rawStart, tokens[close].rawStart + tokens[close].token.length);
     } catch {
-      return true;
+      continue;
     }
-  });
+  }
+  return null;
+}
+
+function needleWarnings(value: string, range: { startCol: number; endCol: number }): LintResult[] {
+  const tokens = needleTokens(value);
+  const results: LintResult[] = [];
+  if (tokens.some(t => t.token === 'url:')) {
+    results.push({ message: 'Empty "url:" token in the needle — the snippet ignores it', severity: 'warning', ...range });
+  }
+  const cut = cutNeedleRegex(tokens, value);
+  if (cut) {
+    results.push({
+      message: `The needle is split on spaces and every token must match: "${value}" cuts the regex "${cut}"`,
+      severity: 'warning',
+      ...range,
+    });
+  }
+  return results;
+}
+
+const isMouseEventOption = (option: string) =>
+  option === 'trigger' || option === 'continue' || option.startsWith('event') || option.startsWith('delay');
+
+function mouseEventArgFindings(value: string): Array<{ message: string; severity: 'error' | 'warning' }> {
+  const parts = value.split('$');
+  if (parts.length < 2) return [];
+  const findings: Array<{ message: string; severity: 'error' | 'warning' }> = [];
+  if (!parts[0].trim()) {
+    findings.push({ message: 'The selector before "$" is empty — the snippet throws and the filter does nothing', severity: 'error' });
+  }
+  if (!parts[1].toLowerCase().split(',').filter(Boolean).every(isMouseEventOption)) {
+    findings.push({
+      message: `simulate-mouse-event cuts each argument at the first "$": the selector is "${parts[0]}" and "${parts[1]}" is read as options`,
+      severity: 'warning',
+    });
+  }
+  if (parts.length > 2) {
+    findings.push({
+      message: `simulate-mouse-event reads options only up to the second "$": "$${parts.slice(2).join('$')}" is ignored`,
+      severity: 'warning',
+    });
+  }
+  return findings;
 }
 
 const regexChecks = new WeakMap<SnippetCall, { key: string; invalid: Set<number> }>();
@@ -330,7 +421,7 @@ function malformedRegexArguments(call: SnippetCall): Set<number> {
   const cached = regexChecks.get(call);
   if (cached?.key === key) return cached.invalid;
   const invalid = new Set<number>();
-  const schema = SNIPPETS[call.name];
+  const schema = SNIPPETS.get(call.name);
   if (schema) args.forEach((value, index) => {
     const arg = argumentSchema(schema, index);
     if (value !== null && arg?.regex && activeArgument(arg, args) && hasMalformedRegex(value, arg)) invalid.add(index);
@@ -343,8 +434,9 @@ function argumentRanges(call: SnippetCall, bodyOffset: number): Array<{ startCol
   let start = bodyOffset + call.nameOffset + call.name.length + 1;
   return call.args.map((raw, index) => {
     const offset = call.argOffsets?.[index];
+    const quotes = offset && raw.trim() === '' ? 1 : 0;
     const range = offset
-      ? { startCol: bodyOffset + offset.start, endCol: bodyOffset + offset.end }
+      ? { startCol: bodyOffset + offset.start - quotes, endCol: bodyOffset + offset.end + quotes }
       : { startCol: start, endCol: start + raw.length };
     start += raw.length + 1;
     return range;
@@ -355,15 +447,125 @@ function hasDecodingFailure(call: SnippetCall): boolean {
   return call.runtimeArgs?.includes(null) === true;
 }
 
+function enumIncludes(arg: ArgSchema, value: string): boolean {
+  if (!arg.enum) return true;
+  if (!arg.enumCaseInsensitive) return arg.enum.includes(value);
+  const lower = value.toLowerCase();
+  return arg.enum.some(v => v.toLowerCase() === lower);
+}
+
+function keywordTypo(value: string, keywords: readonly string[]): string | null {
+  if (value.length < 4 || keywords.includes(value) || /^\d+$/.test(value)) return null;
+  const lower = value.toLowerCase();
+  const caseSlip = keywords.find(k => k.toLowerCase() === lower);
+  if (caseSlip) return caseSlip;
+  const suffixed = keywords.find(k => lower.startsWith(k.toLowerCase()) && value.length - k.length <= 3);
+  if (suffixed) return suffixed;
+  if (value.length < 5) return null;
+  return keywords.find(k => Math.abs(value.length - k.length) <= 1 && levenshtein(value, k) === 1) ?? null;
+}
+
+const RACE_END_ACTIONS = new Set(['stop', 'end', 'finish']);
+
+function isRaceEnd(action: string | null | undefined): boolean {
+  return action != null && RACE_END_ACTIONS.has(action);
+}
+
+const FORGIVING_OPEN = /:(?:is|where)\(/iy;
+
+function stripForgivingLists(selector: string): string {
+  let out = '';
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < selector.length && selector[j] !== ch) j += selector[j] === '\\' ? 2 : 1;
+      out += selector.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    FORGIVING_OPEN.lastIndex = i;
+    if (!FORGIVING_OPEN.test(selector)) {
+      out += ch;
+      continue;
+    }
+    let depth = 1;
+    let quote = '';
+    let j = FORGIVING_OPEN.lastIndex;
+    for (; j < selector.length && depth > 0; j++) {
+      const c = selector[j];
+      if (quote) {
+        if (c === '\\') j++;
+        else if (c === quote) quote = '';
+      } else if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')') depth--;
+    }
+    out += ':is(*)';
+    i = j - 1;
+  }
+  return out;
+}
+
+function hasNonCssAttributeAction(selectors: Selector[][]): boolean {
+  return selectors.some(sequence => sequence.some(token =>
+    (token.type === 'attribute' && token.action === 'not') ||
+    (token.type === 'pseudo' && Array.isArray(token.data) && hasNonCssAttributeAction(token.data))));
+}
+
+function invalidPreventListenerSelector(selector: string): { reason: string; certain: boolean } | null {
+  if (selector === 'window' || selector === 'document') return null;
+  const css = stripForgivingLists(stripCssComments(selector));
+  if (!css.trim()) return { reason: 'empty selector', certain: true };
+  if (/\^\^(?:sh|svg)\^\^/.test(maskQuoted(css))) return { reason: 'demarcators are not CSS', certain: true };
+  let parsed: Selector[][];
+  try {
+    parsed = parseCss(css);
+  } catch (e: unknown) {
+    return { reason: e instanceof Error ? e.message : 'invalid selector', certain: false };
+  }
+  if (parsed.some(sequence => sequence.length === 0 || isTraversal(sequence[0]))) {
+    return { reason: 'starts with a combinator', certain: true };
+  }
+  if (parsed.some(sequence => isTraversal(sequence[sequence.length - 1]))) {
+    return { reason: 'ends with a combinator', certain: true };
+  }
+  return hasNonCssAttributeAction(parsed) ? { reason: '"!=" is not CSS', certain: true } : null;
+}
+
+// Nested snippet call pasted into an argument (checks every arg, not just schema slots).
+// Debugging snippets take free text / log-filter patterns, so their args are exempt.
+function nestedCallFindings(
+  schema: SnippetSchema,
+  args: Array<string | null>,
+  ranges: Array<{ startCol: number; endCol: number }>
+): LintResult[] {
+  const results: LintResult[] = [];
+  if (schema.category === 'debugging') return results;
+  for (let i = 0; i < args.length; i++) {
+    const argVal = args[i];
+    const nested = argVal === null || argVal === undefined ? null : findNestedSnippetName(argVal);
+    if (nested) {
+      results.push({
+        message: `Argument looks like a nested "${nested}" snippet call — check quoting`,
+        severity: 'warning',
+        ...ranges[i],
+      });
+    }
+  }
+  return results;
+}
+
 export function validateSnippetCall(
   call: SnippetCall,
-  bodyOffset: number
+  bodyOffset: number,
+  exception = false
 ): LintResult[] {
   const results: LintResult[] = [];
   const { name, nameOffset } = call;
   const args = call.runtimeArgs ?? call.args;
   const absStart = bodyOffset + nameOffset;
-  const absEnd = absStart + name.length;
+  const absEnd = absStart + (call.nameLength ?? name.length);
   const ranges = argumentRanges(call, bodyOffset);
   const decodeFailed = hasDecodingFailure(call);
   if (decodeFailed) {
@@ -377,9 +579,10 @@ export function validateSnippetCall(
   }
 
   // Deprecated check
-  if (DEPRECATED[name]) {
+  const deprecation = DEPRECATED.get(name);
+  if (deprecation) {
     results.push({
-      message: `Deprecated snippet "${name}": ${DEPRECATED[name]}`,
+      message: `Deprecated snippet "${name}": ${deprecation}`,
       severity: 'warning',
       startCol: absStart,
       endCol: absEnd,
@@ -388,7 +591,8 @@ export function validateSnippetCall(
   }
 
   // Unknown snippet
-  if (!SNIPPETS[name]) {
+  const schema = SNIPPETS.get(name);
+  if (!schema) {
     const suggestion = findClosest(name);
     results.push({
       message: suggestion
@@ -401,8 +605,7 @@ export function validateSnippetCall(
     return results;
   }
 
-  if (decodeFailed) return results;
-  const schema = SNIPPETS[name];
+  if (decodeFailed || exception) return results;
 
   // Debugging snippets should not appear in the live list
   if (schema.category === 'debugging') {
@@ -427,8 +630,21 @@ export function validateSnippetCall(
 
   const requiredArgs = schema.args.filter(a => a.required);
 
+  const pairsIndex = schema.args.findIndex(a => a.pairs);
+  const emptyRequired = schema.args.some((arg, index) => arg.nonEmpty && args[index] === '');
+  const pairsError = pairsIndex !== -1 && !emptyRequired && args.length >= pairsIndex &&
+    (args.length === pairsIndex || (args.length - pairsIndex) % 2 !== 0);
+  if (pairsError) {
+    results.push({
+      message: `"${name}" needs property/value pairs (the snippet throws "Uneven pairs")`,
+      severity: 'error',
+      startCol: absStart,
+      endCol: absEnd,
+    });
+  }
+
   // Missing required args
-  if (args.length < requiredArgs.length) {
+  if (!pairsError && args.length < requiredArgs.length) {
     results.push({
       message: `"${name}" requires ${requiredArgs.length} argument(s) but got ${args.length}`,
       severity: 'warning',
@@ -465,31 +681,80 @@ export function validateSnippetCall(
 
   for (let i = 0; i < args.length; i++) {
     const argSchema = argumentSchema(schema, i);
-    if (!argSchema) break;
+    if (!argSchema || (variadicArg?.max !== undefined && i >= variadicArg.max)) break;
     const argVal = args[i];
     if (argVal === null || argVal === undefined) continue;
     const { startCol: argStart, endCol: argEnd } = ranges[i];
 
     if (invalidRegexes.has(i)) {
+      const exact = argVal === call.args[i] && argEnd - argStart === argVal.length;
+      const spans = argSchema.regex === 'needle-tokens' && exact
+        ? needleTokens(argVal).filter(t => isMalformedPattern(t.pattern, argSchema))
+          .map(t => ({ startCol: argStart + t.start, endCol: argStart + t.start + t.pattern.length }))
+        : [{ startCol: argStart, endCol: argEnd }];
+      for (const span of spans) {
+        results.push({
+          message: `Malformed regex in "${argSchema.name}" of "${name}" — the snippets library treats it as literal text`,
+          severity: 'warning',
+          ...span,
+        });
+      }
+    }
+
+    if (argSchema.regex === 'needle-tokens') results.push(...needleWarnings(argVal, ranges[i]));
+
+    if (argSchema.warnUnless && !argSchema.warnUnless.includes(argVal)) {
       results.push({
-        message: `Malformed regex in "${argSchema.name}" of "${name}" — the snippets library treats it as literal text`,
+        message: `"${argSchema.name}" only reacts to "${argSchema.warnUnless[0]}" — "${argVal}" has no effect (one property per call)`,
         severity: 'warning',
         startCol: argStart,
         endCol: argEnd,
       });
     }
 
-    // Enum validation
-    if (argSchema.enum && !argSchema.enum.includes(argVal)) {
-      const isNumericLiteral = argSchema.allowsNumericLiteral === true && /^\d+$/.test(argVal);
-      if (!isNumericLiteral) {
-        results.push({
-          message: `Invalid value "${argVal}" for "${argSchema.name}". Expected one of: ${argSchema.enum.join(', ')}`,
-          severity: 'error',
-          startCol: argStart,
-          endCol: argEnd,
-        });
+    if (argSchema.selector && argVal.trim() === '') {
+      results.push({
+        message: `'${argVal}' is not a valid selector for "${argSchema.name}" — the snippet throws and the filter does nothing`
+          + (argSchema.selector === 'search' ? '; repeat the selector to search the same elements' : ''),
+        severity: 'error',
+        startCol: argStart,
+        endCol: argEnd,
+      });
+    }
+
+    if (argSchema.nonEmpty && argVal === '') {
+      results.push({
+        message: `'' is not a valid "${argSchema.name}" for "${name}" — the snippet throws and the filter does nothing`,
+        severity: 'error',
+        startCol: argStart,
+        endCol: argEnd,
+      });
+    }
+
+    if (name === 'simulate-mouse-event') {
+      for (const finding of mouseEventArgFindings(argVal)) {
+        results.push({ ...finding, startCol: argStart, endCol: argEnd });
       }
+    }
+
+    // Enum validation
+    if (argSchema.enum && !enumIncludes(argSchema, argVal)) {
+      results.push({
+        message: `Invalid value "${argVal}" for "${argSchema.name}". Expected one of: ${argSchema.enum.join(', ')}`,
+        severity: 'error',
+        startCol: argStart,
+        endCol: argEnd,
+      });
+    }
+
+    const keyword = argSchema.keywords ? keywordTypo(argVal, argSchema.keywords) : null;
+    if (keyword) {
+      results.push({
+        message: `"${argVal}" is not a value keyword, so the snippet uses it as a literal string. Did you mean "${keyword}"?`,
+        severity: 'warning',
+        startCol: argStart,
+        endCol: argEnd,
+      });
     }
 
     // Source-enforced format; non-empty values that fail it are silently ignored
@@ -534,23 +799,7 @@ export function validateSnippetCall(
 
   }
 
-  // Nested snippet call pasted into an argument (checks every arg, not just schema slots).
-  // Debugging snippets take free text / log-filter patterns, so their args are exempt.
-  if (schema.category !== 'debugging') {
-    for (let i = 0; i < args.length; i++) {
-      const argVal = args[i];
-      const nested = argVal === null || argVal === undefined ? null : findNestedSnippetName(argVal);
-      if (nested) {
-        const { startCol: argStart, endCol: argEnd } = ranges[i];
-        results.push({
-          message: `Argument looks like a nested "${nested}" snippet call — check quoting`,
-          severity: 'warning',
-          startCol: argStart,
-          endCol: argEnd,
-        });
-      }
-    }
-  }
+  results.push(...nestedCallFindings(schema, args, ranges));
 
   for (const [index, arg] of schema.args.entries()) {
     if (arg.when?.required && activeArgument(arg, args) && args[index] !== null && !args[index]) {
@@ -559,6 +808,28 @@ export function validateSnippetCall(
         severity: 'error',
         startCol: absStart,
         endCol: absEnd,
+      });
+    }
+  }
+
+  if (name === 'prevent-listener') {
+    if (args.length >= 1 && args[0] === '' && !args[1]) {
+      results.push({
+        message: `"prevent-listener" needs an event type or a handler pattern`,
+        severity: 'error',
+        startCol: absStart,
+        endCol: absEnd,
+      });
+    }
+    const selector = args[2];
+    const invalid = selector ? invalidPreventListenerSelector(selector) : null;
+    if (invalid) {
+      results.push({
+        message: invalid.certain
+          ? `Invalid selector "${selector}" for "prevent-listener" (${invalid.reason}) — the snippet throws and the filter does nothing`
+          : `Selector "${selector}" for "prevent-listener" may be invalid (${invalid.reason}) — if the browser rejects it, the snippet throws`,
+        severity: invalid.certain ? 'error' : 'warning',
+        ...ranges[2],
       });
     }
   }
@@ -593,7 +864,7 @@ export const REPLACEMENT_ARGS: Readonly<Record<string, number>> = {
 export function detectDoubleQuotedArgs(body: string, calls: SnippetCall[], bodyOffset: number): LintResult[] {
   const results: LintResult[] = [];
   for (const call of calls) {
-    const schema = SNIPPETS[call.name];
+    const schema = SNIPPETS.get(call.name);
     for (const [index, off] of (call.argOffsets ?? []).entries()) {
       if (body[off.start - 1] === "'" || regexParts(call.args[index])) continue;
       const raw = body.slice(off.start, off.end);
@@ -615,7 +886,7 @@ export function detectDoubleQuotedArgs(body: string, calls: SnippetCall[], bodyO
 /** Check quote sanity in a snippet chain body: unclosed quotes and quotes opening/closing mid-token */
 export function validateSnippetBody(body: string, bodyOffset: number): LintResult[] {
   const results: LintResult[] = [];
-  let escapedAt = -1; // escaped chars are literal content, not boundaries
+  let escapedAt = -2; // escaped chars are literal content, not boundaries
 
   const midToken = (i: number) => {
     results.push({
@@ -647,25 +918,46 @@ export function validateSnippetBody(body: string, bodyOffset: number): LintResul
 /** Unquoted args starting with "/" (regex or bare xpath) containing spaces or ";":
  *  ABP's tokenizer has no regex awareness — a space splits the argument and a ";"
  *  ends the whole command — silent divergence from how this linter parses them */
+function unquotedSlash(body: string, from: number, to: number): number {
+  let inQuote = false;
+  for (let i = from; i < to; i++) {
+    if (body[i] === '\\') { i++; continue; }
+    if (body[i] === "'") inQuote = !inQuote;
+    else if (!inQuote && body[i] === '/') return i;
+  }
+  return -1;
+}
+
 export function detectUnquotedRegexBreaks(body: string, calls: SnippetCall[], bodyOffset: number): LintResult[] {
   const results: LintResult[] = [];
   if (!body.includes('/')) return results;
-  for (const call of calls) {
-    if (!call.argOffsets) continue;
+  calls.forEach((call, index) => {
+    if (!call.argOffsets) return;
     for (const off of call.argOffsets) {
       if (body[off.start] !== '/' || body[off.start - 1] === "'") continue;
-      const bare = unquotedRegexBreak(body.slice(off.start, off.end));
-      if (bare === null) continue;
+      if (!unquotedRegexBreak(body.slice(off.start, off.end))) continue;
       results.push({
-        message: bare === ';'
-          ? 'ABP splits the snippet chain at an unquoted ";" (no regex awareness) — quote the argument or escape it'
-          : 'ABP splits unquoted arguments on spaces (no regex awareness) — quote the argument or escape the spaces',
+        message: 'ABP splits unquoted arguments on spaces (no regex awareness) — quote the argument or escape the spaces',
         severity: 'warning',
         startCol: bodyOffset + off.start,
         endCol: bodyOffset + off.end,
       });
     }
-  }
+    const last = call.argOffsets[call.argOffsets.length - 1];
+    const next = calls[index + 1];
+    if (!last || !next || body[last.start] !== '/' || body[last.start - 1] === "'") return;
+    if (body[last.end] !== ';' || /\s/.test(body[last.end + 1] ?? ' ')) return;
+    if (SNIPPETS.has(next.name) || DEPRECATED.has(next.name)) return;
+    if (body.slice(last.start + 1, last.end).replace(/\\[\s\S]/g, '').includes('/')) return;
+    const close = unquotedSlash(body, next.nameOffset, calls[index + 2]?.nameOffset ?? body.length);
+    if (close === -1) return;
+    results.push({
+      message: 'ABP splits the snippet chain at an unquoted ";" (no regex awareness) — quote the argument or escape it',
+      severity: 'warning',
+      startCol: bodyOffset + last.start,
+      endCol: bodyOffset + close + 1,
+    });
+  });
   return results;
 }
 
@@ -714,14 +1006,15 @@ export function detectLostRegexEscapes(body: string, calls: SnippetCall[], bodyO
 
   for (const call of calls) {
     if (!call.argOffsets || hasDecodingFailure(call)) continue;
-    const schema = SNIPPETS[call.name];
+    const schema = SNIPPETS.get(call.name);
     if (!schema) continue;
     const args = call.runtimeArgs ?? call.args;
     for (const [index, off] of call.argOffsets.entries()) {
       const arg = argumentSchema(schema, index);
       const value = args[index];
       if (!arg?.regex || value === null || value === undefined || !activeArgument(arg, args)) continue;
-      if (malformedRegexArguments(call).has(index)) continue;
+      const perToken = arg.regex === 'needle-tokens';
+      if (!perToken && malformedRegexArguments(call).has(index)) continue;
       const raw = body.slice(off.start, off.end);
       const offsets: Array<{ start: number; end: number }> = [];
       if (decodeSnippetArgument(raw, offsets) !== value) continue;
@@ -730,7 +1023,7 @@ export function detectLostRegexEscapes(body: string, calls: SnippetCall[], bodyO
       for (const pattern of regexPatterns(value, arg)) {
         const start = value.indexOf(pattern, patternOffset);
         patternOffset = start + pattern.length;
-        if (!regexParts(pattern)) continue;
+        if (!regexParts(pattern) || (perToken && isMalformedPattern(pattern, arg))) continue;
         for (let i = start; i < start + pattern.length; i++) {
           const span = offsets[i];
           if (span.end - span.start !== 2 || raw[span.start] !== '\\') continue;
@@ -778,7 +1071,7 @@ export function detectDuplicateCalls(calls: SnippetCall[], bodyOffset: number): 
         message: `Duplicate snippet call — identical "${call.name}" call already appears in this filter`,
         severity: 'warning',
         startCol: abs,
-        endCol: abs + call.name.length,
+        endCol: abs + (call.nameLength ?? call.name.length),
       });
     } else {
       seen.add(key);
@@ -793,8 +1086,7 @@ export function validateSnippetChain(calls: SnippetCall[], bodyOffset: number): 
   if (calls.some(hasDecodingFailure)) return [];
   const results: LintResult[] = [];
 
-  let raceDepth = 0;
-  let raceStartCall: SnippetCall | null = null;
+  let activeRace: SnippetCall | null = null;
   let hasAnyRace = false;
 
   // First pass: check race start/stop balance
@@ -802,31 +1094,37 @@ export function validateSnippetChain(calls: SnippetCall[], bodyOffset: number): 
     if (call.name !== 'race') continue;
     hasAnyRace = true;
     const args = call.runtimeArgs ?? call.args;
+    const abs = bodyOffset + call.nameOffset;
     if (args[0] === 'start') {
-      raceDepth++;
-      if (raceDepth === 1) raceStartCall = call;
-    } else if (args[0] === 'stop') {
-      if (raceDepth === 0) {
-        const abs = bodyOffset + call.nameOffset;
+      if (activeRace) {
         results.push({
-          message: '"race stop" without a matching "race start"',
+          message: '"race start" replaces the race that is still running',
+          severity: 'warning',
+          startCol: abs,
+          endCol: abs + (call.nameLength ?? call.name.length),
+        });
+      }
+      activeRace = call;
+    } else if (isRaceEnd(args[0])) {
+      if (!activeRace) {
+        results.push({
+          message: `"race ${args[0]}" without a matching "race start"`,
           severity: 'error',
           startCol: abs,
-          endCol: abs + 'race'.length,
+          endCol: abs + (call.nameLength ?? call.name.length),
         });
-      } else {
-        raceDepth--;
       }
+      activeRace = null;
     }
   }
 
-  if (raceDepth > 0 && raceStartCall) {
-    const abs = bodyOffset + raceStartCall.nameOffset;
+  if (activeRace) {
+    const abs = bodyOffset + activeRace.nameOffset;
     results.push({
       message: '"race start" without a matching "race stop"',
       severity: 'error',
       startCol: abs,
-      endCol: abs + 'race'.length,
+      endCol: abs + (activeRace.nameLength ?? activeRace.name.length),
     });
   }
 
@@ -837,12 +1135,12 @@ export function validateSnippetChain(calls: SnippetCall[], bodyOffset: number): 
       if (call.name === 'race') {
         const args = call.runtimeArgs ?? call.args;
         if (args[0] === 'start') inRace = true;
-        else if (args[0] === 'stop') inRace = false;
+        else if (isRaceEnd(args[0])) inRace = false;
         continue;
       }
       if (!inRace) continue;
 
-      const schema = SNIPPETS[call.name];
+      const schema = SNIPPETS.get(call.name);
       if (!schema) continue; // already flagged as unknown by validateSnippetCall
 
       const supported =
@@ -858,7 +1156,7 @@ export function validateSnippetChain(calls: SnippetCall[], bodyOffset: number): 
           message: `"${call.name}" is not supported inside a race block`,
           severity: 'warning',
           startCol: abs,
-          endCol: abs + call.name.length,
+          endCol: abs + (call.nameLength ?? call.name.length),
         });
       }
     }

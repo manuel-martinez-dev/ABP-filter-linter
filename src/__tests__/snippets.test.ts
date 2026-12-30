@@ -128,10 +128,13 @@ describe('decoded snippet validation and regex boundaries', () => {
     expect(body.slice(nameResult.startCol, nameResult.endCol)).toBe(name);
   });
 
-  it('reports a trailing incomplete escape', () => {
-    const results = run('hide-if-contains foo' + '\\');
+  it('reports a trailing backslash, which makes ABP drop the last command', () => {
+    const line = 'example.com#$#log a; hide-if-contains foo' + '\\';
+    expect(splitSnippetChain('log a; hide-if-contains foo' + '\\').map(c => c.name)).toEqual(['log']);
+    const results = lintRawLine(line, 0).filter(r => r.severity === 'error');
     expect(results).toHaveLength(1);
-    expect(results[0].message).toContain('Invalid escape');
+    expect(results[0].message).toBe('The filter ends with a backslash, which escapes the end of the filter — ABP drops this command');
+    expect(line.slice(results[0].startCol, results[0].endCol)).toBe('hide-if-contains foo' + '\\');
   });
 
   it('keeps decoding failures visible when duplicate checks are suppressed', () => {
@@ -328,8 +331,16 @@ describe('splitSnippetChain arg parsing', () => {
     expect(splitSnippetChain("log it\\'s")[0].args).toEqual(["it's"]);
   });
 
-  it('treats unquoted /regex with spaces/ as a single arg', () => {
-    expect(splitSnippetChain('abort-on-property-read Math /break;case \\$$/')[0].args).toEqual(['Math', '/break;case \\$$/']);
+  it('splits at an unquoted ";" inside a bare regex, as ABP does', () => {
+    const calls = splitSnippetChain('abort-on-property-read Math /break;case \\$$/');
+    expect(calls.map(c => [c.name, ...(c.runtimeArgs ?? [])])).toEqual([['abort-on-property-read', 'Math', '/break'], ['case', '$$/']]);
+  });
+
+  it('explains the split when a later "/" would have closed the regex', () => {
+    const line = 'example.com#$#abort-on-property-read Math /break;case \\$$/';
+    const advice = lintRawLine(line, 0).filter(r => r.message.startsWith('ABP splits the snippet chain'));
+    expect(advice).toHaveLength(1);
+    expect(line.slice(advice[0].startCol, advice[0].endCol)).toBe('/break;case \\$$/');
   });
 
   it('treats regex with multiple spaces as a single arg', () => {
@@ -341,10 +352,9 @@ describe('splitSnippetChain arg parsing', () => {
     expect(splitSnippetChain('log foo\tbar\tbaz')[0].args).toEqual(['foo', 'bar', 'baz']);
   });
 
-  it('does not split on ; inside a tab-delimited regex arg', () => {
+  it('splits at ";" after a tab-delimited bare regex', () => {
     const calls = splitSnippetChain('abort-on-property-read Math\t/break;case/');
-    expect(calls).toHaveLength(1);
-    expect(calls[0].args).toEqual(['Math', '/break;case/']);
+    expect(calls.map(c => c.name)).toEqual(['abort-on-property-read', 'case/']);
   });
 });
 
@@ -435,21 +445,130 @@ describe('empty string and quote-aware split fixes', () => {
   });
 });
 
-describe('json-override value enum', () => {
-  it('accepts valid keyword value', () => {
-    const call = { name: 'json-override', args: ['data.ads', 'undefined'], nameOffset: 0 };
+describe('override value keywords', () => {
+  const run = (name: string, value: string) =>
+    validateSnippetCall({ name, args: name === 'json-override' ? ['data.ads', value] : ['ads.config', value], nameOffset: 0 }, 0);
+
+  it.each([
+    ['json-override', 'undefined'], ['json-override', 'falseStr'], ['json-override', 'trueStr'],
+    ['json-override', 'falseFunc'], ['json-override', '42'], ['json-override', 'AdsBot-Google'],
+    ['override-property-read', 'googlebot'], ['override-property-read', 'Chrome/1'],
+    ['override-property-read', 'none'], ['override-property-read', 'test'], ['override-property-read', 'emptyStr'],
+    ['override-property-read', 'full'], ['override-property-read', 'tree'], ['override-property-read', 'noopFn'],
+  ])('%s accepts %s', (name, value) => {
+    expect(run(name, value)).toHaveLength(0);
+  });
+
+  it('accepts an empty string value', () => {
+    const calls = splitSnippetChain("json-override data.ads ''");
+    expect(validateSnippetCall(calls[0], 0)).toHaveLength(0);
+  });
+
+  it.each([
+    ['override-property-read', 'emptyObject', 'emptyObj'],
+    ['override-property-read', 'True', 'true'],
+    ['json-override', 'emptyArry', 'emptyArray'],
+    ['json-override', 'noopFun', 'noopFunc'],
+  ])('%s warns on near-keyword %s', (name, value, keyword) => {
+    const results = run(name, value);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('warning');
+    expect(results[0].message).toContain(`Did you mean "${keyword}"`);
+  });
+
+  it('marks the value argument range', () => {
+    const calls = splitSnippetChain('override-property-read aclib emptyObject');
+    const [result] = validateSnippetCall(calls[0], 10);
+    expect([result.startCol, result.endCol]).toEqual([10 + 29, 10 + 40]);
+  });
+});
+
+describe('tmp-cover-ads arguments', () => {
+  it('accepts a call with no options', () => {
+    expect(lintRawLine('example.com#$#tmp-cover-ads;', 0)).toHaveLength(0);
+  });
+
+  it('accepts key:value options', () => {
+    expect(lintRawLine("example.com#$#tmp-cover-ads '-selector:.zq-slot' -block-clicks:false", 0)).toHaveLength(0);
+  });
+
+  it('still needs a domain', () => {
+    expect(lintRawLine('#$#tmp-cover-ads', 0).some(r => r.severity === 'error' && r.message.includes('domain'))).toBe(true);
+  });
+});
+
+describe('replace-*-request remove mode', () => {
+  it.each(['replace-fetch-request', 'replace-xhr-request'])('%s accepts remove', name => {
+    const call = { name, args: ['jsonpath($.tracking)', '', '', 'remove'], nameOffset: 0 };
     expect(validateSnippetCall(call, 0)).toHaveLength(0);
   });
 
-  it('accepts integer value (allowsNumericLiteral)', () => {
-    const call = { name: 'json-override', args: ['data.ads', '42'], nameOffset: 0 };
-    expect(validateSnippetCall(call, 0)).toHaveLength(0);
+  it.each(['replace-fetch-request', 'replace-xhr-request'])('%s rejects an unknown mode', name => {
+    const results = validateSnippetCall({ name, args: ['jsonpath($.tracking)', '', '', 'delete'], nameOffset: 0 }, 0);
+    expect(results.some(r => r.severity === 'error' && r.message.includes('replace, append, remove'))).toBe(true);
+  });
+});
+
+describe('prevent-element-src-loading tagName case', () => {
+  it.each(['LINK', 'Script', 'iframe'])('accepts %s', tag => {
+    expect(validateSnippetCall({ name: 'prevent-element-src-loading', args: [tag, '/ads/'], nameOffset: 0 }, 0)).toHaveLength(0);
   });
 
-  it('errors on arbitrary string value', () => {
-    const call = { name: 'json-override', args: ['data.ads', 'emptyStr'], nameOffset: 0 };
-    const results = validateSnippetCall(call, 0);
-    expect(results.some(r => r.severity === 'error' && r.message.includes('emptyStr'))).toBe(true);
+  it('rejects an unsupported tag', () => {
+    const results = validateSnippetCall({ name: 'prevent-element-src-loading', args: ['VIDEO', '/ads/'], nameOffset: 0 }, 0);
+    expect(results.some(r => r.severity === 'error' && r.message.includes('VIDEO'))).toBe(true);
+  });
+});
+
+describe('prevent-listener type and selector', () => {
+  const run = (body: string) => splitSnippetChain(body).flatMap(call => validateSnippetCall(call, 0));
+
+  it.each([
+    "prevent-listener '' /adsCheck/",
+    'prevent-listener click',
+    'prevent-listener click /h/ window',
+    'prevent-listener click /h/ document',
+    'prevent-listener click /h/ .ad-slot',
+    "prevent-listener click /h/ ''",
+  ])('accepts %s', body => {
+    expect(run(body)).toHaveLength(0);
+  });
+
+  it.each(["prevent-listener ''", "prevent-listener '' ''"])('errors when type and handler are both empty: %s', body => {
+    const results = run(body);
+    expect(results.some(r => r.severity === 'error' && r.message.includes('needs an event type or a handler pattern'))).toBe(true);
+  });
+
+  it.each(['.host^^sh^^.ad', '[x!=y]'])('errors on selector %s', selector => {
+    const results = run(`prevent-listener click /h/ '${selector}'`);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toContain(`Invalid selector "${selector}"`);
+  });
+});
+
+describe('log-if-computed-style-matches pairs', () => {
+  const run = (body: string) => validateSnippetCall(splitSnippetChain(body)[0], 0);
+
+  it('accepts even pairs', () => {
+    expect(run('log-if-computed-style-matches t s color red display none')).toHaveLength(0);
+  });
+
+  it('errors on an odd number of pair values', () => {
+    const results = run('log-if-computed-style-matches t s color');
+    expect(results.some(r => r.severity === 'error' && r.message.includes('Uneven pairs'))).toBe(true);
+  });
+
+  it('errors on zero pairs without a duplicate count warning', () => {
+    const results = run('log-if-computed-style-matches t s');
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toContain('Uneven pairs');
+  });
+
+  it('keeps the count warning when the type or specifier is missing', () => {
+    const results = run('log-if-computed-style-matches t');
+    expect(results.some(r => r.message.includes('Uneven pairs'))).toBe(false);
+    expect(results.some(r => r.message.includes('requires 3 argument(s)'))).toBe(true);
   });
 });
 
@@ -583,8 +702,8 @@ describe('race direction validation', () => {
     expect(validateSnippetCall({ name: 'race', args: ['start'], nameOffset: 0 }, 0)).toHaveLength(0);
   });
 
-  it('passes race stop', () => {
-    expect(validateSnippetCall({ name: 'race', args: ['stop'], nameOffset: 0 }, 0)).toHaveLength(0);
+  it.each(['stop', 'end', 'finish'])('passes race %s', action => {
+    expect(validateSnippetCall({ name: 'race', args: [action], nameOffset: 0 }, 0)).toHaveLength(0);
   });
 
   it('passes race start with winners count', () => {
@@ -603,8 +722,34 @@ describe('race direction validation', () => {
 });
 
 describe('validateSnippetChain — race block', () => {
-  it('passes a valid race block', () => {
-    const calls = splitSnippetChain('race start; hide-if-contains foo .bar; race stop');
+  it.each(['stop', 'end', 'finish'])('passes a valid race block closed with %s', action => {
+    const calls = splitSnippetChain(`race start; hide-if-contains foo .bar; race ${action}`);
+    expect(validateSnippetChain(calls, 0)).toHaveLength(0);
+  });
+
+  it.each(['end', 'finish'])('names the word used when race %s has no start', action => {
+    const results = validateSnippetChain(splitSnippetChain(`hide-if-contains foo .bar; race ${action}`), 0);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toBe(`"race ${action}" without a matching "race start"`);
+  });
+
+  it('ends the race block at race end', () => {
+    const calls = splitSnippetChain('race start; hide-if-contains foo .bar; race end; abort-on-property-read adHandler');
+    expect(validateSnippetChain(calls, 0)).toHaveLength(0);
+  });
+
+  it('still scans inside a block closed with race finish', () => {
+    const calls = splitSnippetChain('race start; abort-on-property-read adHandler; race finish');
+    expect(validateSnippetChain(calls, 0).some(r => r.message.includes('not supported inside a race block'))).toBe(true);
+  });
+
+  it.each(['hide-if-matches-xpath3 //div', 'hide-if-shadow-contains ad'])('warns on %s inside a race block (noRace)', snippet => {
+    const calls = splitSnippetChain(`race start; ${snippet}; race stop`);
+    expect(validateSnippetChain(calls, 0).some(r => r.severity === 'warning' && r.message.includes('not supported inside a race block'))).toBe(true);
+  });
+
+  it('still allows hide-if-matches-xpath inside a race block', () => {
+    const calls = splitSnippetChain('race start; hide-if-matches-xpath //div; race stop');
     expect(validateSnippetChain(calls, 0)).toHaveLength(0);
   });
 
@@ -869,7 +1014,7 @@ describe('nested snippet call in argument', () => {
       `hide-if-matches-xpath 'hide-if-matches-xpath './/div[@class="foo"]/ancestor::li[1]''`
     );
     expect(calls).toHaveLength(1);
-    expect(calls[0].args[0]).toBe('hide-if-matches-xpath ');
+    expect(calls[0].args[0]).toBe('hide-if-matches-xpath .//div[@class="foo"]/ancestor::li[1]');
     const results = validateSnippetCall(calls[0], 0);
     expect(results.some(r => r.severity === 'warning' && r.message.includes('nested "hide-if-matches-xpath"'))).toBe(true);
   });
@@ -940,12 +1085,8 @@ describe('validateSnippetBody — misplaced quotes', () => {
     expect(validateSnippetBody("log it\\'s fine", 0)).toHaveLength(0);
   });
 
-  it('ignores quotes inside regex args (no false unclosed warning)', () => {
-    expect(validateSnippetBody("hide-if-contains /don't/ div", 0)).toHaveLength(0);
-  });
-
-  it('ignores quotes inside tab-delimited regex args', () => {
-    expect(validateSnippetBody("hide-if-contains\t/don't/\tdiv", 0)).toHaveLength(0);
+  it.each(["hide-if-contains /don't/ div", "hide-if-contains\t/don't/\tdiv"])('warns on a quote inside a bare regex, which ABP reads as an open quote: %j', body => {
+    expect(validateSnippetBody(body, 0).some(r => r.message === 'Unclosed single quote in snippet arguments')).toBe(true);
   });
 
   it('warns when an opening quote follows an escaped space', () => {
@@ -1189,8 +1330,16 @@ describe('schema drift fixes — previously flagged, now clean', () => {
   });
 
   it('allows hide-if-contains-similar-text with ignoreChars and maxSearches', () => {
-    const calls = splitSnippetChain("hide-if-contains-similar-text Sponsored .ad-box '' 2 5");
+    const calls = splitSnippetChain('hide-if-contains-similar-text Sponsored .ad-box .ad-box 2 5');
     expect(validateSnippetCall(calls[0], 0)).toHaveLength(0);
+  });
+
+  it("errors on '' as searchSelector of hide-if-contains-similar-text", () => {
+    const calls = splitSnippetChain("hide-if-contains-similar-text Sponsored .ad-box '' 2 5");
+    const results = validateSnippetCall(calls[0], 0);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toContain('repeat the selector');
   });
 
   it('drops debug to exactly the debugging-snippet warning', () => {
@@ -1362,5 +1511,297 @@ describe('tmp-empty-gam-response arguments', () => {
 
   it('records the ABP version that shipped it', () => {
     expect(snippetData.snippets['tmp-empty-gam-response'].since).toBe('4.53.0');
+  });
+});
+
+describe('setConfigurable values', () => {
+  const run = (body: string) => validateSnippetCall(splitSnippetChain(body)[0], 0);
+
+  it.each([
+    'abort-on-property-read adsCheck false',
+    'abort-on-property-read adsCheck true',
+    "abort-on-property-read adsCheck ''",
+    'abort-on-property-write adsCheck false',
+    'override-property-read ads.enabled false false',
+  ])('accepts %s', body => {
+    expect(run(body)).toHaveLength(0);
+  });
+
+  it.each([
+    ['abort-on-property-read adsCheck adsRun', 'adsRun'],
+    ['abort-on-property-write adsCheck adsRun', 'adsRun'],
+    ['override-property-read ads.enabled false adsRun', 'adsRun'],
+  ])('warns on %s', (body, value) => {
+    const results = run(body);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('warning');
+    expect(results[0].message).toBe(`"setConfigurable" only reacts to "false" — "${value}" has no effect (one property per call)`);
+  });
+});
+
+describe('simulate-mouse-event "$" options', () => {
+  const run = (body: string) => validateSnippetCall(splitSnippetChain(body)[0], 0);
+
+  it.each([
+    "simulate-mouse-event '.btn$trigger'",
+    "simulate-mouse-event '.btn$delay=300,event=mousedown'",
+    "simulate-mouse-event '.btn$Trigger,'",
+    'simulate-mouse-event .btn .next$continue',
+  ])('accepts %s', body => {
+    expect(run(body)).toHaveLength(0);
+  });
+
+  it('warns when "$" sits inside the selector', () => {
+    const results = run(`simulate-mouse-event 'a[href$=".pdf"]'`);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toBe('simulate-mouse-event cuts each argument at the first "$": the selector is "a[href" and "=".pdf"]" is read as options');
+  });
+
+  it('warns on a second "$"', () => {
+    expect(run("simulate-mouse-event '.btn$trigger$continue'")).toHaveLength(1);
+  });
+});
+
+describe("'' as a selector argument", () => {
+  const run = (body: string) => validateSnippetCall(splitSnippetChain(body)[0], 0)
+    .filter(r => r.message.startsWith("'' is not a valid selector"));
+
+  it.each([
+    "hide-if-contains Sponsored '' .label",
+    "hide-if-has-and-matches-style '' .card",
+    "hide-if-labelled-by Sponsored .card ''",
+    "hide-if-shadow-contains ad ''",
+    "hide-if-canvas-contains ad ''",
+    "skip-video '' //x",
+    "simulate-mouse-event ''",
+    "freeze-element .ad '' ''",
+    "log-if-selector-exists '' telemetry",
+  ])('errors without a search hint on %s', body => {
+    const results = run(body);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).not.toContain('repeat the selector');
+  });
+
+  it.each([
+    "hide-if-contains Sponsored .card ''",
+    "hide-if-contains-visible-text Sponsored .card ''",
+    "hide-if-contains-and-matches-style Sponsored .card ''",
+    "hide-if-svg-contains ad .card ''",
+  ])('errors with a search hint on %s', body => {
+    const results = run(body);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toContain('; repeat the selector to search the same elements');
+  });
+
+  it('leaves non-selector empty args alone', () => {
+    expect(run("hide-if-canvas-contains ad canvas '' data")).toHaveLength(0);
+  });
+});
+
+describe('replace-* needle tokens', () => {
+  const lint = (needle: string) =>
+    lintRawLine(`example.com#$#replace-fetch-response /x/ y '${needle}'`, 0);
+
+  it.each([
+    'url:/api/ ads',
+    'url:/init url:/status',
+    'url:/interstitial? banner_id',
+    'url:track-playback/v1/devices/ adstudio-assets',
+    '"/5441/',
+  ])('accepts %s', needle => {
+    expect(lint(needle)).toHaveLength(0);
+  });
+
+  it('warns on an empty url: token', () => {
+    const results = lint('url: ads');
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toBe('Empty "url:" token in the needle — the snippet ignores it');
+  });
+
+  it('warns when a space cuts a regex', () => {
+    const results = lint('/ad block/i');
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toBe('The needle is split on spaces and every token must match: "/ad block/i" cuts the regex "/ad block/i"');
+  });
+
+  it('checks a long needle with no regex quickly', () => {
+    const needle = [...Array(300).fill('/['), ...Array(300).fill('b/')].join(' ');
+    const start = performance.now();
+    expect(lint(needle).some(r => r.message.includes('cuts the regex'))).toBe(false);
+    expect(performance.now() - start).toBeLessThan(250);
+  });
+
+  it('marks only the malformed token', () => {
+    const line = "example.com#$#replace-xhr-request /x/ y 'url:/api/v1 ads'";
+    const results = lintRawLine(line, 0);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toContain('Malformed regex in "needle"');
+    expect([results[0].startCol, results[0].endCol]).toEqual([line.indexOf('/api/v1'), line.indexOf('/api/v1') + 7]);
+  });
+
+  it('still checks escapes in the valid token next to a malformed one', () => {
+    const line = String.raw`example.com#$#replace-fetch-request /x/ y 'url:/api/v1 /ad\.js/'`;
+    const results = lintRawLine(line, 0);
+    expect(results.some(r => r.message.includes('Malformed regex in "needle"'))).toBe(true);
+    const escape = results.find(r => r.message.includes('loses its backslash'));
+    expect(escape).toBeDefined();
+    expect([escape!.startCol, escape!.endCol]).toEqual([line.indexOf('\\.'), line.indexOf('\\.') + 2]);
+  });
+});
+
+describe('code review fixes', () => {
+  const run = (line: string) => lintRawLine(line, 0);
+  const span = (line: string, r: { startCol: number; endCol: number }) => line.slice(r.startCol, r.endCol);
+
+  it.each([
+    "example.com#$#prevent-listener click '' ':is(.ok,[x!=y])'",
+    "example.com#$#prevent-listener click '' ':where(.ok,[x!=y])'",
+  ])('accepts a forgiving selector list: %s', line => {
+    expect(run(line)).toHaveLength(0);
+  });
+
+  it.each([
+    ["example.com#$#prevent-listener click /h/ '[x!=y]'", '"!=" is not CSS'],
+    ["example.com#$#prevent-listener click /h/ '.a:not([x!=y])'", '"!=" is not CSS'],
+    ["example.com#$#prevent-listener click /h/ ' '", 'empty selector'],
+    ["example.com#$#prevent-listener click /h/ '> .ad'", 'starts with a combinator'],
+  ])('errors on prevent-listener selector in %s', (line, reason) => {
+    const results = run(line);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toContain(`(${reason})`);
+  });
+
+  it('ignores simulate-mouse-event arguments past the seventh', () => {
+    const results = run("example.com#$#simulate-mouse-event .a .b .c .d .e .f .g ''");
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toContain('accepts at most 7 argument(s)');
+  });
+
+  it('errors on an empty selector before "$"', () => {
+    const results = run('example.com#$#simulate-mouse-event $trigger');
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toBe('The selector before "$" is empty — the snippet throws and the filter does nothing');
+  });
+
+  it('names the suffix after a second "$" as ignored', () => {
+    const results = run('example.com#$#simulate-mouse-event .ad$trigger$delay=0');
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toBe('simulate-mouse-event reads options only up to the second "$": "$delay=0" is ignored');
+  });
+
+  it.each(['stop', 'end', 'finish'])('flags a restarted race and the extra race %s', action => {
+    const line = `example.com#$#race start; race start; race ${action}; race ${action}`;
+    const results = run(line);
+    expect(results.map(r => [r.severity, r.message])).toEqual([
+      ['warning', '"race start" replaces the race that is still running'],
+      ['error', `"race ${action}" without a matching "race start"`],
+    ]);
+    expect(results[0].startCol).toBe(line.indexOf('race start', 20));
+  });
+
+  it("underlines both quotes of an empty '' argument", () => {
+    const line = "example.com#$#hide-if-contains Sponsored ''";
+    const [result] = run(line);
+    expect(span(line, result)).toBe("''");
+  });
+
+  it.each(["'/foo url:bar/'", "'url:/foo url:bar/'"])('does not join tokens across a new url: target in %s', needle => {
+    expect(run(`example.com#$#replace-fetch-response /x/ y ${needle}`)).toHaveLength(0);
+  });
+
+  it.each([
+    ["'url:/foo bar/'", 'url:/foo bar/'],
+    ["'/ad  block/i'", '/ad  block/i'],
+  ])('quotes the source text of a cut regex in %s', (needle, quoted) => {
+    const results = run(`example.com#$#replace-fetch-response /x/ y ${needle}`);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toContain(`cuts the regex "${quoted}"`);
+  });
+
+  it.each([
+    "example.com#$#log-if-computed-style-matches '' null display none",
+    "example.com#$#log-if-computed-style-matches '' null display",
+  ])('reports the empty type, not the pairs, in %s', line => {
+    const results = run(line);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toBe(`'' is not a valid "type" for "log-if-computed-style-matches" — the snippet throws and the filter does nothing`);
+    expect(span(line, results[0])).toBe("''");
+  });
+
+  it('reports an empty log-if-selector-exists type', () => {
+    const results = run("example.com#$#log-if-selector-exists .ad ''");
+    expect(results.some(r => r.message === `'' is not a valid "type" for "log-if-selector-exists" — the snippet throws and the filter does nothing`)).toBe(true);
+  });
+
+  it.each(['constructor', 'toString', 'hasOwnProperty', '__proto__'])('treats %s as an unknown snippet', name => {
+    const results = run(`example.com#$#${name}`);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toMatch(new RegExp(`^Unknown snippet "${name}"`));
+  });
+});
+
+describe('code review round 2 fixes', () => {
+  const run = (line: string) => lintRawLine(line, 0);
+  const span = (line: string, r: { startCol: number; endCol: number }) => line.slice(r.startCol, r.endCol);
+
+  it('keeps the typo hint on a filter but not on the exception that cancels it', () => {
+    expect(run('tvparapobreskids.com#$#override-property-read aclib emptyObject')).toHaveLength(1);
+    expect(run('tvparapobreskids.com#@$#override-property-read aclib emptyObject')).toHaveLength(0);
+  });
+
+  it.each([
+    "example.com#@$#hide-if-contains Sponsored ''",
+    'example.com#@$#prevent-element-src-loading video /x/',
+    "example.com#@$#log-if-computed-style-matches '' null display",
+    'example.com#@$#race start 0',
+  ])('does not judge exception arguments as live code: %s', line => {
+    expect(run(line)).toHaveLength(0);
+  });
+
+  it('checks command names on exceptions, not their argument spelling', () => {
+    expect(run('example.com#@$#hide-if-contain x').some(r => r.message.startsWith('Unknown snippet "hide-if-contain"'))).toBe(true);
+    expect(run('example.com#@$#log-if-script-loads x y').some(r => r.message.startsWith('Deprecated snippet'))).toBe(true);
+    expect(run("example.com#@$#hide-if-contains 'open").map(r => r.message)).toEqual(['Unclosed single quote in snippet arguments']);
+  });
+
+  it.each([
+    "example.com#$#prevent-listener click '' ':is(.good,)'",
+    "example.com#$#prevent-listener click '' ':is(.good,[x!=y])'",
+  ])('accepts forgiving lists the browser accepts: %s', line => {
+    expect(run(line)).toHaveLength(0);
+  });
+
+  it.each([
+    ["example.com#$#prevent-listener click /h/ 'div >'", 'Invalid selector "div >" for "prevent-listener" (ends with a combinator)'],
+    ["example.com#$#prevent-listener click /h/ '[x!=y]'", 'Invalid selector "[x!=y]" for "prevent-listener" ("!=" is not CSS)'],
+    ["example.com#$#prevent-listener click /h/ 'div['", 'Selector "div[" for "prevent-listener" may be invalid'],
+  ])('warns on %s', (line, text) => {
+    const results = run(line);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toContain(text);
+  });
+
+  it('errors on an empty search for prevent-element-src-loading', () => {
+    const line = "example.com#$#prevent-element-src-loading IMG ''";
+    const results = run(line);
+    expect(results).toHaveLength(1);
+    expect(results[0].message).toBe(`'' is not a valid "search" for "prevent-element-src-loading" — the snippet throws and the filter does nothing`);
+    expect(run('example.com#$#prevent-element-src-loading IMG ads')).toHaveLength(0);
+  });
+
+  it.each([
+    ["example.com#$#hide-if-contains Sponsored ' '", "' ' is not a valid selector for \"selector\""],
+    ["example.com#$#simulate-mouse-event '   $trigger'", 'The selector before "$" is empty'],
+  ])('errors on a whitespace-only selector in %s', (line, text) => {
+    const results = run(line);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toContain(text);
+    expect(span(line, results[0]).trim()).not.toBe('');
   });
 });

@@ -59,9 +59,11 @@ describe('validateCosmeticSelector', () => {
     expect(await validateCosmeticSelector('.aside { margin: 0; background: none }', 0)).toHaveLength(0);
   });
 
-  it('warns on empty action block', async () => {
-    const results = await validateCosmeticSelector('.ad { }', 0);
-    expect(results.some(r => r.severity === 'warning' && r.message.includes('Empty'))).toBe(true);
+  it.each(['.ad { }', '.ad {}'])('errors on empty action block %s', async body => {
+    const results = await validateCosmeticSelector(body, 0);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toContain('the block is empty');
   });
 
   it('returns no errors for empty selector', async () => {
@@ -77,35 +79,55 @@ describe('validateCosmeticSelector', () => {
     expect(await validateCosmeticSelector('.ad-banner', 0)).toHaveLength(0);
   });
 
-  it('passes when attribute value contains braces (findActionBlock must not split on them)', async () => {
-    expect(await validateCosmeticSelector('div[data-x="val{x}"] { color: red }', 0)).toHaveLength(0);
+  it('passes when attribute value contains braces', async () => {
+    expect(await validateCosmeticSelector('div[data-x="val{x}"] { display: none }', 0)).toHaveLength(0);
   });
 
   it('passes display: none !important', async () => {
     expect(await validateCosmeticSelector('div { display: none !important }', 0)).toHaveLength(0);
   });
 
-  it('passes CSS custom property declaration', async () => {
-    expect(await validateCosmeticSelector('div { --custom: value }', 0)).toHaveLength(0);
+  it.each([
+    ['div { --custom: value }', '"--custom: value"'],
+    ['div { display none }', '"display none"'],
+    ['div { display: }', '"display"'],
+    ['div { : none }', '": none"'],
+    ["div { background-image: url('a;b.png') }", '"background-image: url(\'a"'],
+    ['.ad { color: red; }', '"color: red"'],
+    ['.ad { rgb(0,0,0) }', '"rgb(0,0,0)"'],
+  ])('errors on action block ABP rejects: %s', async (body, declaration) => {
+    const results = await validateCosmeticSelector(body, 0);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toBe(`ABP rejects this action block (filter_elemhide_invalid_inline_css): ${declaration}`);
   });
 
-  it('warns on missing colon in CSS declaration', async () => {
-    const results = await validateCosmeticSelector('div { display none }', 0);
-    expect(results.some(r => r.severity === 'warning' && r.message.includes('missing colon'))).toBe(true);
+  it('marks the action block range', async () => {
+    const [result] = await validateCosmeticSelector('.ad { color: red; }', 5);
+    expect([result.startCol, result.endCol]).toEqual([9, 24]);
   });
 
-  it('warns on empty value in CSS declaration', async () => {
-    const results = await validateCosmeticSelector('div { display: }', 0);
-    expect(results.some(r => r.severity === 'warning' && r.message.includes('empty value'))).toBe(true);
+  it.each([
+    '.ad { color: #f00 }',
+    '.ad { remove: true }',
+    '.ad {remove:true;}',
+    '.ad { broken; display: none; }',
+    '.ad { color: red; color: #fff; }',
+    '.ad { height: 250px !important; width: 30%; }',
+  ])('passes action block ABP accepts: %s', async body => {
+    expect(await validateCosmeticSelector(body, 0)).toHaveLength(0);
   });
 
-  it('warns on empty property name in CSS declaration', async () => {
-    const results = await validateCosmeticSelector('div { : none }', 0);
-    expect(results.some(r => r.severity === 'warning' && r.message.includes('empty property name'))).toBe(true);
+  it.each(['.ad{remove:true;}', '.ad\t{display: none}'])('errors when no space precedes the action block: %s', async body => {
+    const results = await validateCosmeticSelector(body, 2);
+    expect(results).toHaveLength(1);
+    expect(results[0].severity).toBe('error');
+    expect(results[0].message).toContain('needs a space before "{"');
+    expect(results[0].startCol).toBe(2 + body.indexOf('{'));
   });
 
-  it('does not warn when semicolon is inside url() value', async () => {
-    expect(await validateCosmeticSelector("div { background-image: url('a;b.png') }", 0)).toHaveLength(0);
+  it('passes escaped braces in a class name', async () => {
+    expect(await validateCosmeticSelector('.ad\\{x\\}', 0)).toHaveLength(0);
   });
 });
 
@@ -134,8 +156,9 @@ describe('checkGenericBodyLength (filter_elemhide_not_specific_enough)', () => {
     expect(checkGenericBodyLength(['~example.com'], 'ad', 14)).not.toBeNull();
   });
 
-  it('counts raw length like core (no trim)', () => {
-    expect(checkGenericBodyLength([], ' .a', 2)).toBeNull();
+  it('counts the trimmed length, as ABP normalizes the body first', () => {
+    expect(checkGenericBodyLength([], ' .a', 2)).not.toBeNull();
+    expect(checkGenericBodyLength([], ' .ab', 2)).toBeNull();
   });
 });
 

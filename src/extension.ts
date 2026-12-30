@@ -3,6 +3,7 @@ import { parseLine, isAbpDocument } from './parser';
 import { lintRawLine } from './validators/lint-line';
 import { buildDuplicateKey } from './validators/syntax';
 import { toDiagnostic } from './diagnostics';
+import { LintTracker } from './lint-tracker';
 
 const COLLECTION_NAME = 'abp-filter-linter';
 
@@ -26,6 +27,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(collection, errorLineDecoration, warningLineDecoration);
 
   const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const tracker = new LintTracker();
 
   function applyDecorations(editor: vscode.TextEditor) {
     const diags = collection.get(editor.document.uri) ?? [];
@@ -39,8 +41,7 @@ export function activate(context: vscode.ExtensionContext) {
     editor.setDecorations(warningLineDecoration, warningRanges);
   }
 
-  const lint = (doc: vscode.TextDocument) => {
-    if (doc.languageId !== 'plaintext' || !doc.uri.fsPath.endsWith('.txt')) return;
+  const publish = (doc: vscode.TextDocument) => {
     const lines = doc.getText().split(/\r?\n/); // strip \r so CRLF files don't trigger false space errors
 
     if (!isAbpDocument(lines)) {
@@ -88,8 +89,13 @@ export function activate(context: vscode.ExtensionContext) {
     }
   };
 
+  const lint = (doc: vscode.TextDocument, force = false) => {
+    if (doc.languageId !== 'plaintext' || !doc.uri.fsPath.endsWith('.txt')) return;
+    tracker.run(doc.uri.toString(), doc.version, force, () => publish(doc));
+  };
+
   context.subscriptions.push(
-    vscode.workspace.onDidOpenTextDocument(lint),
+    vscode.workspace.onDidOpenTextDocument(doc => lint(doc)),
     vscode.workspace.onDidChangeTextDocument(e => {
       const key = e.document.uri.toString();
       clearTimeout(debounceTimers.get(key));
@@ -99,12 +105,14 @@ export function activate(context: vscode.ExtensionContext) {
       const key = doc.uri.toString();
       clearTimeout(debounceTimers.get(key));
       debounceTimers.delete(key);
+      tracker.forget(key);
     }),
     vscode.workspace.onDidDeleteFiles(e => {
       for (const file of e.files) {
         const key = file.toString();
         clearTimeout(debounceTimers.get(key));
         debounceTimers.delete(key);
+        tracker.forget(key);
         collection.delete(file);
       }
     }),
@@ -121,9 +129,10 @@ export function activate(context: vscode.ExtensionContext) {
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: 'Linting workspace .txt files…', cancellable: false },
         async () => {
+          const open = new Set(vscode.workspace.textDocuments.map(d => d.uri.toString()));
           for (const uri of uris) {
             const doc = await vscode.workspace.openTextDocument(uri);
-            lint(doc);
+            lint(doc, open.has(uri.toString()));
           }
         }
       );

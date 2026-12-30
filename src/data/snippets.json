@@ -23,7 +23,12 @@
         },
         {
           "name": "setConfigurable",
-          "required": false
+          "required": false,
+          "warnUnless": [
+            "false",
+            "true",
+            ""
+          ]
         }
       ]
     },
@@ -36,7 +41,12 @@
         },
         {
           "name": "setConfigurable",
-          "required": false
+          "required": false,
+          "warnUnless": [
+            "false",
+            "true",
+            ""
+          ]
         }
       ]
     },
@@ -180,7 +190,8 @@
       "args": [
         {
           "name": "selector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "options",
@@ -190,7 +201,8 @@
           "name": "exceptions",
           "required": false,
           "variadic": true,
-          "regex": "unflagged"
+          "regex": "unflagged",
+          "selector": true
         }
       ]
     },
@@ -204,18 +216,19 @@
         {
           "name": "value",
           "required": true,
-          "enum": [
+          "keywords": [
             "undefined",
             "false",
             "true",
+            "falseStr",
+            "trueStr",
             "null",
-            "''",
             "noopFunc",
             "trueFunc",
+            "falseFunc",
             "emptyArray",
             "emptyObj"
-          ],
-          "allowsNumericLiteral": true
+          ]
         },
         {
           "name": "rawNeedlePaths",
@@ -287,11 +300,29 @@
         },
         {
           "name": "value",
-          "required": true
+          "required": true,
+          "keywords": [
+            "undefined",
+            "false",
+            "true",
+            "falseStr",
+            "trueStr",
+            "null",
+            "noopFunc",
+            "trueFunc",
+            "falseFunc",
+            "emptyArray",
+            "emptyObj"
+          ]
         },
         {
           "name": "setConfigurable",
-          "required": false
+          "required": false,
+          "warnUnless": [
+            "false",
+            "true",
+            ""
+          ]
         }
       ]
     },
@@ -325,12 +356,14 @@
             "img",
             "iframe",
             "link"
-          ]
+          ],
+          "enumCaseInsensitive": true
         },
         {
           "name": "search",
           "required": true,
-          "regex": true
+          "regex": true,
+          "nonEmpty": true
         }
       ]
     },
@@ -349,7 +382,7 @@
         {
           "name": "needle",
           "required": false,
-          "regex": true
+          "regex": "needle-tokens"
         },
         {
           "name": "mode",
@@ -408,7 +441,7 @@
         {
           "name": "needle",
           "required": false,
-          "regex": true
+          "regex": "needle-tokens"
         },
         {
           "name": "mode",
@@ -428,7 +461,8 @@
           "name": "selectors",
           "required": true,
           "variadic": true,
-          "max": 7
+          "max": 7,
+          "selector": true
         }
       ]
     },
@@ -437,7 +471,8 @@
       "args": [
         {
           "name": "playerSelector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "xpathCondition",
@@ -476,7 +511,8 @@
         },
         {
           "name": "selector",
-          "required": false
+          "required": false,
+          "selector": true
         },
         {
           "name": "clearRectBehavior",
@@ -508,11 +544,13 @@
         },
         {
           "name": "selector",
-          "required": false
+          "required": false,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": "search"
         }
       ]
     },
@@ -527,11 +565,13 @@
         },
         {
           "name": "selector",
-          "required": false
+          "required": false,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": "search"
         },
         {
           "name": "style",
@@ -568,11 +608,13 @@
         },
         {
           "name": "selector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": "search"
         }
       ]
     },
@@ -586,11 +628,13 @@
         },
         {
           "name": "selector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": "search"
         },
         {
           "name": "ignoreChars",
@@ -614,11 +658,13 @@
         },
         {
           "name": "selector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": "search"
         },
         {
           "name": "optionalParameters",
@@ -634,15 +680,18 @@
       "args": [
         {
           "name": "search",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "selector",
-          "required": false
+          "required": false,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": "search"
         },
         {
           "name": "style",
@@ -679,11 +728,13 @@
         },
         {
           "name": "selector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": true
         }
       ]
     },
@@ -731,6 +782,7 @@
     "hide-if-matches-xpath3": {
       "since": "3.19",
       "category": "conditional-hiding",
+      "noRace": true,
       "args": [
         {
           "name": "query",
@@ -745,6 +797,7 @@
     "hide-if-shadow-contains": {
       "since": "3.3",
       "category": "conditional-hiding",
+      "noRace": true,
       "args": [
         {
           "name": "search",
@@ -753,7 +806,8 @@
         },
         {
           "name": "selector",
-          "required": false
+          "required": false,
+          "selector": true
         }
       ]
     },
@@ -768,11 +822,13 @@
         },
         {
           "name": "selector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "searchSelector",
-          "required": false
+          "required": false,
+          "selector": "search"
         },
         {
           "name": "optionalParameters",
@@ -828,7 +884,9 @@
           "required": true,
           "enum": [
             "start",
-            "stop"
+            "stop",
+            "end",
+            "finish"
           ]
         },
         {
@@ -843,7 +901,8 @@
       "args": [
         {
           "name": "type",
-          "required": true
+          "required": true,
+          "nonEmpty": true
         },
         {
           "name": "specifier",
@@ -852,7 +911,8 @@
         {
           "name": "pairs",
           "required": true,
-          "variadic": true
+          "variadic": true,
+          "pairs": true
         }
       ]
     },
@@ -900,11 +960,13 @@
       "args": [
         {
           "name": "selector",
-          "required": true
+          "required": true,
+          "selector": true
         },
         {
           "name": "type",
-          "required": true
+          "required": true,
+          "nonEmpty": true
         },
         {
           "name": "specifier",
@@ -927,14 +989,15 @@
         {
           "name": "needle",
           "required": false,
-          "regex": true
+          "regex": "needle-tokens"
         },
         {
           "name": "mode",
           "required": false,
           "enum": [
             "replace",
-            "append"
+            "append",
+            "remove"
           ]
         }
       ]
@@ -1140,14 +1203,15 @@
         {
           "name": "needle",
           "required": false,
-          "regex": true
+          "regex": "needle-tokens"
         },
         {
           "name": "mode",
           "required": false,
           "enum": [
             "replace",
-            "append"
+            "append",
+            "remove"
           ]
         }
       ]
@@ -1200,7 +1264,7 @@
       "args": [
         {
           "name": "attributes",
-          "required": true,
+          "required": false,
           "variadic": true
         }
       ]

@@ -438,14 +438,14 @@ describe('single "#" before a bare snippet name', () => {
   });
 
   it.each([
-    ['example.com#log foo', 'snippet', 'example.com#$#log foo'],
-    ['example.com#@log foo', 'snippet-exception', 'example.com#@$#log foo'],
-  ])('guesses %s with hedged wording', (line, intended, repairedRaw) => {
+    ['example.com#log foo', 'snippet', 'example.com#$#log foo', true],
+    ['example.com#@log foo', 'snippet-exception', 'example.com#@$#log foo', false],
+  ])('guesses %s with hedged wording', (line, intended, repairedRaw, hedgesRuntimeAdvice) => {
     expect(repairOf(line)).toMatchObject({ tier: 'guess', intended, repairedRaw });
     const results = lint(line);
     expect(results[0].message).toMatch(/^Possibly a malformed snippet/);
     const hedged = results.filter(r => r.message.startsWith('(if this is'));
-    expect(hedged.length).toBeGreaterThan(0);
+    expect(hedged.length > 0).toBe(hedgesRuntimeAdvice);
     expect(hedged.every(r => r.severity === 'warning' && r.message.startsWith('(if this is a snippet'))).toBe(true);
     expect(has(line, FRAGMENT)).toBe(false);
   });
